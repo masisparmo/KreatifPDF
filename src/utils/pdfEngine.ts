@@ -15,6 +15,7 @@ import type {
   FontFamilyKey,
   NativeImageItem,
   PageState,
+  SearchMatch,
   TextSpanItem,
 } from '../types/pdf';
 import {
@@ -539,7 +540,11 @@ export async function loadPdfDocument(bytes: Uint8Array): Promise<{
   pages: PageState[];
 }> {
   // Pass a copy because pdf.js may transfer/detach the underlying ArrayBuffer to the worker
-  const loadingTask = pdfjsLib.getDocument({ data: bytes.slice() });
+  // fontExtraProperties preserves real PDF font names/weights in page.commonObjs for faithful text editing
+  const loadingTask = pdfjsLib.getDocument({
+    data: bytes.slice(),
+    fontExtraProperties: true,
+  });
   const pdfDoc = await loadingTask.promise;
 
   const pages: PageState[] = [];
@@ -560,8 +565,292 @@ export async function loadPdfDocument(bytes: Uint8Array): Promise<{
   return { pdfDoc, pages };
 }
 
+interface PdfJsFontLike {
+  name?: string;
+  loadedName?: string;
+  bold?: boolean;
+  black?: boolean;
+  italic?: boolean;
+  isType3Font?: boolean;
+  missingFile?: boolean;
+  disableFontFace?: boolean;
+  composite?: boolean;
+  fallbackName?: string;
+  toFontChar?: Array<number | undefined>;
+}
+
 /**
- * Extracts clickable native text items from a specific PDF page in top-left logical coordinates (pt).
+ * Checks whether a pdf.js @font-face (e.g. "g_d0_f1") is currently loaded in document.fonts.
+ */
+export function isLoadedDocumentFont(fontName?: string): boolean {
+  if (!fontName || typeof document === 'undefined' || !document.fonts) return false;
+  const target = fontName.replace(/^["']|["']$/g, '');
+  for (const face of document.fonts) {
+    const fam = face.family.replace(/^["']|["']$/g, '');
+    if (fam === target && face.status === 'loaded') {
+      return true;
+    }
+  }
+  return false;
+}
+
+function rgbToHex(r: number, g: number, b: number): string {
+  const clamp = (v: number) => Math.max(0, Math.min(255, Math.round(v)));
+  return (
+    '#' +
+    [clamp(r), clamp(g), clamp(b)]
+      .map((c) => c.toString(16).padStart(2, '0'))
+      .join('')
+      .toUpperCase()
+  );
+}
+
+function medianChannel(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)];
+}
+
+/**
+ * Synchronously samples the actual rendered PDF page canvas around and inside a text span
+ * to recover the exact original text color, exact background cover color (white, tinted badge,
+ * colored table cell, etc.), and a visual bold fallback when PDF font metadata is obfuscated.
+ */
+export function sampleNativeTextAppearance(
+  pageCanvas: HTMLCanvasElement | null,
+  rect: { x: number; y: number; width: number; height: number },
+  pageWidthPt: number,
+  pageHeightPt: number
+): { textColor: string; backgroundColor: string; visualBold: boolean } {
+  const fallback = { textColor: '#0F172A', backgroundColor: '#FFFFFF', visualBold: false };
+  if (!pageCanvas || pageCanvas.width <= 0 || pageCanvas.height <= 0) return fallback;
+
+  const ctx = pageCanvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return fallback;
+
+  const scaleX = pageCanvas.width / Math.max(1, pageWidthPt);
+  const scaleY = pageCanvas.height / Math.max(1, pageHeightPt);
+  const padPx = Math.max(2, Math.round(2.5 * Math.min(scaleX, scaleY)));
+
+  const rx = Math.max(0, Math.floor(rect.x * scaleX));
+  const ry = Math.max(0, Math.floor(rect.y * scaleY));
+  const rw = Math.max(2, Math.min(pageCanvas.width - rx, Math.ceil(rect.width * scaleX)));
+  const rh = Math.max(2, Math.min(pageCanvas.height - ry, Math.ceil(rect.height * scaleY)));
+
+  const sx = Math.max(0, rx - padPx);
+  const sy = Math.max(0, ry - padPx);
+  const sw = Math.min(pageCanvas.width - sx, rw + padPx * 2);
+  const sh = Math.min(pageCanvas.height - sy, rh + padPx * 2);
+  if (sw < 2 || sh < 2) return fallback;
+
+  let imgData: ImageData;
+  try {
+    imgData = ctx.getImageData(sx, sy, sw, sh);
+  } catch {
+    return fallback;
+  }
+
+  const data = imgData.data;
+
+  // 1. Sample outer perimeter pixels to determine the exact background color behind this text
+  const bgR: number[] = [];
+  const bgG: number[] = [];
+  const bgB: number[] = [];
+  const sampleEdgePixel = (px: number, py: number) => {
+    const idx = (py * sw + px) * 4;
+    if (data[idx + 3] < 200) return;
+    bgR.push(data[idx]);
+    bgG.push(data[idx + 1]);
+    bgB.push(data[idx + 2]);
+  };
+
+  for (let x = 0; x < sw; x++) {
+    sampleEdgePixel(x, 0);
+    sampleEdgePixel(x, sh - 1);
+  }
+  for (let y = 1; y < sh - 1; y++) {
+    sampleEdgePixel(0, y);
+    sampleEdgePixel(sw - 1, y);
+  }
+
+  const medBgR = bgR.length > 0 ? medianChannel(bgR) : 255;
+  const medBgG = bgG.length > 0 ? medianChannel(bgG) : 255;
+  const medBgB = bgB.length > 0 ? medianChannel(bgB) : 255;
+  const backgroundColor = rgbToHex(medBgR, medBgG, medBgB);
+
+  // 2. Inspect interior pixels to recover exact ink color (top contrasting cluster avoids anti-aliasing)
+  const innerStartX = rx - sx;
+  const innerEndX = Math.min(sw, innerStartX + rw);
+  const innerStartY = ry - sy;
+  const innerEndY = Math.min(sh, innerStartY + rh);
+
+  const candidates: Array<{ r: number; g: number; b: number; dist: number; x: number; y: number }> = [];
+  const rowRuns: number[] = [];
+
+  for (let y = innerStartY; y < innerEndY; y++) {
+    let currentRun = 0;
+    for (let x = innerStartX; x < innerEndX; x++) {
+      const idx = (y * sw + x) * 4;
+      const r = data[idx];
+      const g = data[idx + 1];
+      const b = data[idx + 2];
+      const dist = Math.hypot(r - medBgR, g - medBgG, b - medBgB);
+      if (dist > 34) {
+        candidates.push({ r, g, b, dist, x, y });
+        currentRun++;
+      } else if (currentRun > 0) {
+        rowRuns.push(currentRun);
+        currentRun = 0;
+      }
+    }
+    if (currentRun > 0) {
+      rowRuns.push(currentRun);
+    }
+  }
+
+  if (candidates.length === 0) {
+    return { textColor: '#0F172A', backgroundColor, visualBold: false };
+  }
+
+  // Sort by contrast distance descending and take the crispest 35% core glyph pixels
+  candidates.sort((a, b) => b.dist - a.dist);
+  const coreCount = Math.max(4, Math.floor(candidates.length * 0.35));
+  const core = candidates.slice(0, coreCount);
+  const textColor = rgbToHex(
+    medianChannel(core.map((p) => p.r)),
+    medianChannel(core.map((p) => p.g)),
+    medianChannel(core.map((p) => p.b))
+  );
+
+  // 3. Visual stroke-width heuristic for obfuscated fonts without Bold/Regular metadata
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const p of candidates) {
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+  const inkHeight = Math.max(6, maxY - minY + 1);
+  // Ignore tiny 1px speckles and wide horizontal bars (like underlines)
+  const stemRuns = rowRuns.filter((run) => run >= 1.5 && run <= inkHeight * 0.45);
+  const medianStem = stemRuns.length > 0 ? medianChannel(stemRuns) : 0;
+  const visualBold = medianStem / inkHeight >= 0.142;
+
+  return { textColor, backgroundColor, visualBold };
+}
+
+function cleanPdfFontName(rawName: string): {
+  displayLabel: string;
+  baseFamily: string;
+  bold: boolean;
+  italic: boolean;
+  weightKnown: boolean;
+} {
+  // Strip 6-letter PDF subset tag e.g. "ABCDEF+Poppins-Bold" -> "Poppins-Bold"
+  const stripped = rawName.replace(/^[A-Z]{6}\+/, '').trim();
+  const normalized = stripped.replace(/[_]/g, ' ');
+
+  const hasBoldToken =
+    /bold|black|heavy|semibold|demibold|extrabold|ultrabold|demi|(?:-|,)bd\b|700|800|900|600/i.test(
+      normalized
+    );
+  const hasRegularToken =
+    /regular|normal|book|light|thin|roman|medium|400|300|200|100/i.test(normalized);
+  const hasItalicToken = /italic|oblique|slant|ital|(?:-|,)it\b/i.test(normalized);
+
+  // Clean base family name for CSS fallback & readable label
+  const baseRaw = stripped
+    .split(/[-,]/)[0]
+    .replace(/(PS|MT|Std|Pro|LT|W3|W6|Regular|Bold|Italic|Oblique|Light|Medium|SemiBold|ExtraBold|Black|Heavy)$/i, '')
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const isCrypticCode =
+    !baseRaw ||
+    baseRaw.length <= 2 ||
+    /^(g_d\d+_f\d+|f\d+|tt\d+|c\d+|cidfont|font\d+|t\d+)$/i.test(baseRaw);
+
+  const baseFamily = isCrypticCode ? '' : baseRaw;
+
+  const styleParts: string[] = [];
+  if (hasBoldToken) styleParts.push('Bold');
+  if (hasItalicToken) styleParts.push('Italic');
+  const displayLabel = baseFamily
+    ? styleParts.length > 0
+      ? `${baseFamily} ${styleParts.join(' ')}`
+      : baseFamily
+    : '';
+
+  return {
+    displayLabel,
+    baseFamily,
+    bold: hasBoldToken,
+    italic: hasItalicToken,
+    weightKnown: hasBoldToken || hasRegularToken,
+  };
+}
+
+function matchClosestFontKey(
+  rawFontName: string,
+  styleFamily?: string,
+  fallbackName?: string
+): FontFamilyKey {
+  const hay = `${rawFontName} ${styleFamily || ''} ${fallbackName || ''}`.toLowerCase();
+
+  if (/montserrat/.test(hay)) return 'montserrat';
+  if (/poppins|nunito|quicksand|fredoka|rubik|varela|comfortaa|mulish|manrope/.test(hay)) {
+    return 'poppins';
+  }
+  if (/jakarta/.test(hay)) return 'plus-jakarta';
+  if (
+    /dm\s*sans|inter|roboto|open\s*sans|lato|helvetica|arial|calibri|segoe|verdana|tahoma|noto\s*sans|source\s*sans|work\s*sans|liberation\s*sans|dejavu\s*sans/.test(
+      hay
+    )
+  ) {
+    return 'dm-sans';
+  }
+  if (/oswald|condensed|narrow|impact|bebas|anton/.test(hay)) return 'oswald';
+  if (/playfair|didot|bodoni|cinzel|baskerville/.test(hay)) return 'playfair';
+  if (/merriweather|georgia|cambria|garamond|palatino|charter/.test(hay)) return 'merriweather';
+  if (/lora|times|crimson|noto\s*serif|pt\s*serif|\bserif\b/.test(hay) && !/sans-serif/.test(hay)) {
+    return 'lora';
+  }
+  if (/caveat|comic|hand|marker|kalam|patrick|indie|shadows/.test(hay)) return 'caveat';
+  if (/pacifico|script|brush|cursive|lobster|dancing|satisfy/.test(hay)) return 'pacifico';
+  if (/jetbrains|fira\s*code|consolas|menlo|monaco|source\s*code|inconsolata/.test(hay)) {
+    return 'jetbrains-mono';
+  }
+  if (/courier|mono|typewriter|andale/.test(hay)) return 'courier-prime';
+
+  if (styleFamily === 'monospace' || fallbackName === 'monospace') return 'courier-prime';
+  if (styleFamily === 'serif' || fallbackName === 'serif') return 'lora';
+  if (styleFamily === 'cursive' || fallbackName === 'cursive') return 'caveat';
+  return 'plus-jakarta';
+}
+
+function isUnicodeSafeEmbeddedFont(fontObj: PdfJsFontLike | null, sampleStr: string): boolean {
+  if (!fontObj) return false;
+  if (fontObj.isType3Font || fontObj.missingFile || fontObj.disableFontFace) return false;
+  // Composite CID/Identity-H subset fonts often remap glyphs to PUA/custom indices in pdf.js
+  if (fontObj.composite) return false;
+  if (!fontObj.loadedName) return false;
+
+  if (Array.isArray(fontObj.toFontChar) && fontObj.toFontChar.length > 0) {
+    for (let i = 0; i < sampleStr.length; i++) {
+      const code = sampleStr.charCodeAt(i);
+      if (code <= 32 || code > 126) continue;
+      const mapped = fontObj.toFontChar[code];
+      if (mapped !== undefined && mapped !== code) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * Extracts clickable native text items from a specific PDF page in top-left logical coordinates (pt),
+ * including detected original font family, bold/italic weight, and tight ascent/descent metrics.
  */
 export async function extractPageTextSpans(
   pdfDoc: PdfJsDocument,
@@ -571,7 +860,19 @@ export async function extractPageTextSpans(
   const page = await pdfDoc.getPage(sourcePageIndex + 1);
   const totalRotation = (page.rotate + extraRotation) % 360;
   const viewport = page.getViewport({ scale: 1, rotation: totalRotation });
+
+  // Ensure pdf.js populates page.commonObjs with real font descriptors before reading text
+  try {
+    await page.getOperatorList();
+  } catch {
+    // Continue even if operator list fails
+  }
+
   const textContent = await page.getTextContent();
+  const styles = (textContent.styles || {}) as Record<
+    string,
+    { fontFamily?: string; ascent?: number; descent?: number; vertical?: boolean }
+  >;
 
   const items: TextSpanItem[] = [];
   let idx = 0;
@@ -584,11 +885,54 @@ export async function extractPageTextSpans(
     // Combine viewport transform with text item transform
     const tx = pdfjsLib.Util.transform(viewport.transform, raw.transform);
     const fontHeight = Math.hypot(tx[2], tx[3]) || Math.hypot(tx[0], tx[1]) || 12;
+    const skewRatio = fontHeight > 0 ? Math.abs(tx[2]) / fontHeight : 0;
+
+    const styleInfo = raw.fontName ? styles[raw.fontName] : undefined;
+    const ascentRatio =
+      styleInfo?.ascent && styleInfo.ascent > 0.65 && styleInfo.ascent < 1.05
+        ? styleInfo.ascent
+        : 0.84;
+    const descentRatio =
+      styleInfo?.descent && Math.abs(styleInfo.descent) > 0.1 && Math.abs(styleInfo.descent) < 0.35
+        ? Math.abs(styleInfo.descent)
+        : 0.21;
+
     const x = tx[4];
     const baselineY = tx[5];
-    const y = baselineY - fontHeight * 0.85;
+    const y = baselineY - fontHeight * ascentRatio;
     const width = Math.max(raw.width * viewport.scale, fontHeight * 0.6);
-    const height = Math.max(fontHeight * 1.15, 10);
+    const height = Math.max(fontHeight * (ascentRatio + descentRatio), 9);
+
+    let fontObj: PdfJsFontLike | null = null;
+    if (raw.fontName) {
+      try {
+        if (page.commonObjs.has(raw.fontName)) {
+          fontObj = page.commonObjs.get(raw.fontName) as PdfJsFontLike;
+        } else if (page.objs.has(raw.fontName)) {
+          fontObj = page.objs.get(raw.fontName) as PdfJsFontLike;
+        }
+      } catch {
+        fontObj = null;
+      }
+    }
+
+    const parsedName = cleanPdfFontName(fontObj?.name || '');
+    const bold = Boolean(fontObj?.bold || fontObj?.black || parsedName.bold);
+    const italic = Boolean(fontObj?.italic || parsedName.italic || skewRatio > 0.08);
+    const weightKnown = Boolean(
+      parsedName.weightKnown ||
+        typeof fontObj?.bold === 'boolean' ||
+        typeof fontObj?.black === 'boolean'
+    );
+
+    const fontFamily = matchClosestFontKey(
+      fontObj?.name || '',
+      styleInfo?.fontFamily,
+      fontObj?.fallbackName
+    );
+    const safeNativeFont = isUnicodeSafeEmbeddedFont(fontObj, str)
+      ? fontObj?.loadedName
+      : undefined;
 
     items.push({
       id: `txt_${sourcePageIndex}_${idx++}`,
@@ -598,10 +942,224 @@ export async function extractPageTextSpans(
       width,
       height,
       fontSize: Math.max(7, Math.min(72, Math.round(fontHeight * 10) / 10)),
+      fontFamily,
+      bold,
+      italic,
+      weightKnown,
+      nativeFontName: safeNativeFont,
+      nativeFontCssFallback: parsedName.baseFamily || undefined,
+      nativeFontLabel: parsedName.displayLabel || undefined,
     });
   }
 
   return items;
+}
+
+interface CachedSearchSpan {
+  str: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  baselineY: number;
+  fontSize: number;
+}
+
+const pageSearchTextCache = new WeakMap<PdfJsDocument, Map<string, CachedSearchSpan[]>>();
+
+async function getCachedPageSearchSpans(
+  pdfDoc: PdfJsDocument,
+  sourcePageIndex: number,
+  extraRotation: 0 | 90 | 180 | 270
+): Promise<CachedSearchSpan[]> {
+  let docMap = pageSearchTextCache.get(pdfDoc);
+  if (!docMap) {
+    docMap = new Map();
+    pageSearchTextCache.set(pdfDoc, docMap);
+  }
+  const cacheKey = `${sourcePageIndex}_${extraRotation}`;
+  const cached = docMap.get(cacheKey);
+  if (cached) return cached;
+
+  const page = await pdfDoc.getPage(sourcePageIndex + 1);
+  const totalRotation = (page.rotate + extraRotation) % 360;
+  const viewport = page.getViewport({ scale: 1, rotation: totalRotation });
+  const textContent = await page.getTextContent();
+  const styles = (textContent.styles || {}) as Record<
+    string,
+    { ascent?: number; descent?: number }
+  >;
+
+  const spans: CachedSearchSpan[] = [];
+  for (const raw of textContent.items) {
+    if (!('str' in raw) || !raw.str) continue;
+    const tx = pdfjsLib.Util.transform(viewport.transform, raw.transform);
+    const fontHeight = Math.hypot(tx[2], tx[3]) || Math.hypot(tx[0], tx[1]) || 12;
+    const styleInfo = raw.fontName ? styles[raw.fontName] : undefined;
+    const ascent =
+      styleInfo?.ascent && styleInfo.ascent > 0.65 && styleInfo.ascent < 1.05
+        ? styleInfo.ascent
+        : 0.84;
+    const descent =
+      styleInfo?.descent && Math.abs(styleInfo.descent) > 0.1 && Math.abs(styleInfo.descent) < 0.35
+        ? Math.abs(styleInfo.descent)
+        : 0.21;
+
+    spans.push({
+      str: raw.str,
+      x: tx[4],
+      y: tx[5] - fontHeight * ascent,
+      width: Math.max(raw.width * viewport.scale, fontHeight * 0.4),
+      height: Math.max(fontHeight * (ascent + descent), 9),
+      baselineY: tx[5],
+      fontSize: fontHeight,
+    });
+  }
+
+  docMap.set(cacheKey, spans);
+  return spans;
+}
+
+/**
+ * Searches text across all PDF pages (including multi-span lines and added/edited text annotations)
+ * and returns precise bounding boxes in top-left PDF points for highlighting & auto-scrolling.
+ */
+export async function searchPdfDocument(
+  pdfDoc: PdfJsDocument | null,
+  pages: PageState[],
+  annotations: Annotation[],
+  rawQuery: string,
+  options?: { caseSensitive?: boolean }
+): Promise<SearchMatch[]> {
+  const trimmed = rawQuery.trim();
+  if (!trimmed) return [];
+
+  const caseSensitive = Boolean(options?.caseSensitive);
+  const needle = caseSensitive ? trimmed : trimmed.toLowerCase();
+  const matches: SearchMatch[] = [];
+  let matchCounter = 0;
+
+  for (let pIdx = 0; pIdx < pages.length; pIdx++) {
+    const page = pages[pIdx];
+    const pageNumber = pIdx + 1;
+
+    if (pdfDoc && page.sourcePageIndex !== null) {
+      let spans: CachedSearchSpan[] = [];
+      try {
+        spans = await getCachedPageSearchSpans(pdfDoc, page.sourcePageIndex, page.extraRotation);
+      } catch {
+        spans = [];
+      }
+
+      // Group spans onto visual lines so queries spanning multiple PDF text chunks still match
+      const lines: CachedSearchSpan[][] = [];
+      for (const span of spans) {
+        if (!span.str) continue;
+        let placed = false;
+        for (let i = lines.length - 1; i >= Math.max(0, lines.length - 8); i--) {
+          const ref = lines[i][0];
+          const tol = Math.max(4, Math.min(ref.fontSize, span.fontSize) * 0.45);
+          if (Math.abs(ref.baselineY - span.baselineY) <= tol) {
+            lines[i].push(span);
+            placed = true;
+            break;
+          }
+        }
+        if (!placed) {
+          lines.push([span]);
+        }
+      }
+
+      for (const lineSpans of lines) {
+        lineSpans.sort((a, b) => a.x - b.x);
+        let lineText = '';
+        const segments: Array<{ start: number; end: number; span: CachedSearchSpan }> = [];
+
+        for (let i = 0; i < lineSpans.length; i++) {
+          const sp = lineSpans[i];
+          if (i > 0) {
+            const prev = lineSpans[i - 1];
+            const gap = sp.x - (prev.x + prev.width);
+            const needsSpace =
+              gap > sp.fontSize * 0.16 && !lineText.endsWith(' ') && !sp.str.startsWith(' ');
+            if (needsSpace) {
+              lineText += ' ';
+            }
+          }
+          const start = lineText.length;
+          lineText += sp.str;
+          const end = lineText.length;
+          segments.push({ start, end, span: sp });
+        }
+
+        const haystack = caseSensitive ? lineText : lineText.toLowerCase();
+        let searchFrom = 0;
+        while (searchFrom <= haystack.length - needle.length) {
+          const foundIdx = haystack.indexOf(needle, searchFrom);
+          if (foundIdx === -1) break;
+          const foundEnd = foundIdx + needle.length;
+          searchFrom = foundIdx + Math.max(1, needle.length);
+
+          let minX = Infinity;
+          let minY = Infinity;
+          let maxX = -Infinity;
+          let maxY = -Infinity;
+
+          for (const seg of segments) {
+            if (seg.end <= foundIdx || seg.start >= foundEnd) continue;
+            const localStart = Math.max(0, foundIdx - seg.start);
+            const localEnd = Math.min(seg.span.str.length, foundEnd - seg.start);
+            const len = Math.max(1, seg.span.str.length);
+            const sx = seg.span.x + seg.span.width * (localStart / len);
+            const ex = seg.span.x + seg.span.width * (localEnd / len);
+            minX = Math.min(minX, sx);
+            maxX = Math.max(maxX, Math.max(ex, sx + 6));
+            minY = Math.min(minY, seg.span.y);
+            maxY = Math.max(maxY, seg.span.y + seg.span.height);
+          }
+
+          if (Number.isFinite(minX) && Number.isFinite(minY)) {
+            matches.push({
+              id: `sm_${page.id}_${matchCounter++}`,
+              pageId: page.id,
+              pageNumber,
+              x: Math.max(0, minX - 1),
+              y: Math.max(0, minY - 1),
+              width: Math.max(8, maxX - minX + 2),
+              height: Math.max(10, maxY - minY + 2),
+              snippet: lineText.slice(
+                Math.max(0, foundIdx - 16),
+                Math.min(lineText.length, foundEnd + 16)
+              ),
+            });
+          }
+        }
+      }
+    }
+
+    // Also search user-added or edited TextAnnotations on this page
+    const pageTexts = annotations.filter(
+      (a): a is Extract<Annotation, { type: 'text' }> => a.pageId === page.id && a.type === 'text'
+    );
+    for (const ann of pageTexts) {
+      if (!ann.text) continue;
+      const hay = caseSensitive ? ann.text : ann.text.toLowerCase();
+      if (hay.includes(needle)) {
+        matches.push({
+          id: `sm_ann_${ann.id}_${matchCounter++}`,
+          pageId: page.id,
+          pageNumber,
+          x: ann.x,
+          y: ann.y,
+          width: ann.width,
+          height: ann.height,
+          snippet: ann.text.slice(0, 48),
+        });
+      }
+    }
+  }
+
+  return matches;
 }
 
 /**

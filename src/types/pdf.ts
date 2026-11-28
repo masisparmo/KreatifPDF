@@ -72,8 +72,13 @@ export interface TextAnnotation extends AnnotationBase {
   underline?: boolean;
   script?: TextScriptMode;
   shadow?: boolean;
-  backgroundColor?: string; // e.g. '#FFFFFF' for text replacement cover, or 'transparent'
+  backgroundColor?: string; // e.g. '#FFFFFF' or sampled page bg for text replacement cover, or 'transparent'
   isNativeReplacement?: boolean;
+  nativeFontName?: string; // Verified pdf.js loaded @font-face name when Unicode-safe
+  nativeFontCssFallback?: string; // Cleaned original PDF font family name (e.g. "Nunito", "Arial")
+  nativeFontLabel?: string; // Display label of original PDF font (e.g. "Poppins Bold")
+  nativeFontBold?: boolean; // Whether embedded native face already has bold strokes
+  nativeFontItalic?: boolean; // Whether embedded native face already has italic slant
 }
 
 export interface HighlightAnnotation extends AnnotationBase {
@@ -133,6 +138,13 @@ export interface TextSpanItem {
   width: number;
   height: number;
   fontSize: number;
+  fontFamily: FontFamilyKey;
+  bold: boolean;
+  italic: boolean;
+  weightKnown: boolean;
+  nativeFontName?: string;
+  nativeFontCssFallback?: string;
+  nativeFontLabel?: string;
 }
 
 export interface NativeImageItem {
@@ -198,4 +210,15 @@ export interface SavedSignature {
   label: string;
   dataUrl: string;
   aspectRatio: number;
+}
+
+export interface SearchMatch {
+  id: string;
+  pageId: string;
+  pageNumber: number;
+  x: number; // Top-left PDF points
+  y: number;
+  width: number;
+  height: number;
+  snippet: string;
 }

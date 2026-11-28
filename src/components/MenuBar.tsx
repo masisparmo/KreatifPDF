@@ -13,6 +13,7 @@ import {
   Scissors,
   ClipboardPaste,
   SlidersHorizontal,
+  Search,
 } from 'lucide-react';
 
 interface MenuBarProps {
@@ -37,6 +38,8 @@ interface MenuBarProps {
   onCopy: () => void;
   onCut: () => void;
   onPaste: () => void;
+  isSearchOpen: boolean;
+  onToggleSearch: () => void;
   onOpenMobileInspector?: () => void;
   showInspectorTrigger?: boolean;
 }
@@ -65,6 +68,8 @@ export const MenuBar: React.FC<MenuBarProps> = ({
   onCopy,
   onCut,
   onPaste,
+  isSearchOpen,
+  onToggleSearch,
   onOpenMobileInspector,
   showInspectorTrigger,
 }) => {
@@ -225,6 +230,14 @@ export const MenuBar: React.FC<MenuBarProps> = ({
                 disabled={!hasClipboard || !hasDocument}
                 onClick={() => runAction(onPaste)}
               />
+              <div className="my-1 border-t border-slate-200 dark:border-slate-800" />
+              <MenuItem
+                icon={Search}
+                label="Find"
+                shortcut="Ctrl+F"
+                disabled={!hasDocument}
+                onClick={() => runAction(onToggleSearch)}
+              />
             </div>
           )}
         </div>
@@ -266,6 +279,22 @@ export const MenuBar: React.FC<MenuBarProps> = ({
             >
               <Redo2 className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Redo</span>
+            </button>
+            <div className="w-px h-4 bg-slate-300 dark:bg-slate-700 mx-0.5" aria-hidden="true" />
+            <button
+              type="button"
+              onClick={onToggleSearch}
+              title="Find Text (Ctrl+F)"
+              aria-label="Find Text"
+              aria-pressed={isSearchOpen}
+              className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                isSearchOpen
+                  ? 'bg-blue-700 text-white'
+                  : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Search className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Find</span>
             </button>
           </>
         )}

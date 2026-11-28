@@ -392,19 +392,43 @@ export const PropertiesSidebar: React.FC<PropertiesSidebarProps> = ({
               <select
                 value={
                   selectedAnnotation?.type === 'text'
-                    ? selectedAnnotation.fontFamily
+                    ? selectedAnnotation.nativeFontName || selectedAnnotation.nativeFontCssFallback
+                      ? '__native__'
+                      : selectedAnnotation.fontFamily
                     : styleDefaults.fontFamily
                 }
                 onChange={(e) => {
+                  if (e.target.value === '__native__') return;
                   const fontFamily = e.target.value as FontFamilyKey;
                   if (selectedAnnotation?.type === 'text') {
-                    onUpdateAnnotation(selectedAnnotation.id, { fontFamily }, true);
+                    onUpdateAnnotation(
+                      selectedAnnotation.id,
+                      {
+                        fontFamily,
+                        nativeFontName: undefined,
+                        nativeFontCssFallback: undefined,
+                        nativeFontLabel: undefined,
+                        nativeFontBold: undefined,
+                        nativeFontItalic: undefined,
+                      },
+                      true
+                    );
                   } else {
                     onStyleDefaultsChange({ fontFamily });
                   }
                 }}
                 className="w-full px-2.5 py-2 text-xs border border-slate-300 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 focus:outline-none focus:border-blue-600"
               >
+                {selectedAnnotation?.type === 'text' &&
+                  (selectedAnnotation.nativeFontName ||
+                    selectedAnnotation.nativeFontCssFallback) && (
+                    <option value="__native__">
+                      Font Asli PDF
+                      {selectedAnnotation.nativeFontLabel
+                        ? ` (${selectedAnnotation.nativeFontLabel})`
+                        : ''}
+                    </option>
+                  )}
                 {FONT_OPTIONS.map((f) => (
                   <option key={f.key} value={f.key} style={{ fontFamily: f.cssFamily }}>
                     {f.label} — {f.category}
@@ -452,9 +476,20 @@ export const PropertiesSidebar: React.FC<PropertiesSidebarProps> = ({
                   )}
                   onClick={() => {
                     if (selectedAnnotation?.type === 'text') {
+                      const nextBold = !selectedAnnotation.bold;
+                      const clearEmbedded =
+                        Boolean(selectedAnnotation.nativeFontName) &&
+                        nextBold !== Boolean(selectedAnnotation.nativeFontBold);
                       onUpdateAnnotation(
                         selectedAnnotation.id,
-                        { bold: !selectedAnnotation.bold },
+                        clearEmbedded
+                          ? {
+                              bold: nextBold,
+                              nativeFontName: undefined,
+                              nativeFontBold: undefined,
+                              nativeFontItalic: undefined,
+                            }
+                          : { bold: nextBold },
                         true
                       );
                     } else {
@@ -473,9 +508,20 @@ export const PropertiesSidebar: React.FC<PropertiesSidebarProps> = ({
                   )}
                   onClick={() => {
                     if (selectedAnnotation?.type === 'text') {
+                      const nextItalic = !selectedAnnotation.italic;
+                      const clearEmbedded =
+                        Boolean(selectedAnnotation.nativeFontName) &&
+                        nextItalic !== Boolean(selectedAnnotation.nativeFontItalic);
                       onUpdateAnnotation(
                         selectedAnnotation.id,
-                        { italic: !selectedAnnotation.italic },
+                        clearEmbedded
+                          ? {
+                              italic: nextItalic,
+                              nativeFontName: undefined,
+                              nativeFontBold: undefined,
+                              nativeFontItalic: undefined,
+                            }
+                          : { italic: nextItalic },
                         true
                       );
                     } else {
@@ -538,12 +584,15 @@ export const PropertiesSidebar: React.FC<PropertiesSidebarProps> = ({
             </div>
 
             <label className="flex items-center justify-between text-xs text-slate-700 dark:text-slate-300 cursor-pointer pt-1">
-              <span>Latar putih (menutup teks lama)</span>
+              <span>Latar penutup (menutup teks lama)</span>
               <input
                 type="checkbox"
                 checked={
                   selectedAnnotation?.type === 'text'
-                    ? selectedAnnotation.backgroundColor === '#FFFFFF'
+                    ? Boolean(
+                        selectedAnnotation.backgroundColor &&
+                          selectedAnnotation.backgroundColor !== 'transparent'
+                      )
                     : styleDefaults.textBackground
                 }
                 onChange={(e) => {

@@ -90,6 +90,30 @@ export function getFontCssFamily(key: FontFamilyKey | string): string {
   return FONT_OPTIONS[0].cssFamily;
 }
 
+/**
+ * Builds a CSS font-family stack that prioritizes the original PDF font (when preserved)
+ * and falls back seamlessly per-character to the matched web font.
+ */
+export function getAnnotationFontCss(ann: {
+  fontFamily: FontFamilyKey | string;
+  nativeFontName?: string;
+  nativeFontCssFallback?: string;
+}): string {
+  const base = getFontCssFamily(ann.fontFamily);
+  const parts: string[] = [];
+  if (ann.nativeFontName) {
+    parts.push(`"${ann.nativeFontName.replace(/"/g, '')}"`);
+  }
+  if (ann.nativeFontCssFallback) {
+    const cleanFallback = ann.nativeFontCssFallback.replace(/"/g, '').trim();
+    if (cleanFallback && !base.toLowerCase().includes(cleanFallback.toLowerCase())) {
+      parts.push(`"${cleanFallback}"`);
+    }
+  }
+  parts.push(base);
+  return parts.join(', ');
+}
+
 export interface PenBrushOption {
   id: PenBrushType;
   label: string;
@@ -482,15 +506,19 @@ export function renderStyledTextToPng(
     );
   }
 
+  const isNative = Boolean(ann.isNativeReplacement);
   const scriptMode = ann.script || 'normal';
   const effectiveFontSizePt =
     scriptMode === 'normal' ? ann.fontSize : Math.max(6, ann.fontSize * 0.68);
   const fontPx = effectiveFontSizePt * renderScale;
-  const lineHeightPx = ann.fontSize * 1.25 * renderScale;
+  const lineHeightPx = ann.fontSize * (isNative ? 1.12 : 1.25) * renderScale;
 
-  const fontWeight = ann.bold ? '700' : '400';
-  const fontStyle = ann.italic ? 'italic' : 'normal';
-  const fontFamily = getFontCssFamily(ann.fontFamily);
+  const usingEmbeddedNativeFace = Boolean(ann.nativeFontName);
+  const fontWeight =
+    usingEmbeddedNativeFace && ann.nativeFontBold ? '400' : ann.bold ? '700' : '400';
+  const fontStyle =
+    usingEmbeddedNativeFace && ann.nativeFontItalic ? 'normal' : ann.italic ? 'italic' : 'normal';
+  const fontFamily = getAnnotationFontCss(ann);
 
   ctx.save();
   ctx.globalAlpha = ann.opacity;
@@ -505,7 +533,7 @@ export function renderStyledTextToPng(
     ctx.shadowOffsetY = 1.6 * renderScale;
   }
 
-  const maxLineW = Math.max(20, (ann.width - 4) * renderScale);
+  const maxLineW = Math.max(20, (ann.width - (isNative ? 0 : 4)) * renderScale);
   const paragraphs = (ann.text || '').split('\n');
   const wrappedLines: string[] = [];
 
@@ -535,8 +563,8 @@ export function renderStyledTextToPng(
         ? ann.fontSize * 0.36 * renderScale
         : 0;
 
-  const startX = (padPt + 2) * renderScale;
-  const startY = (padPt + 1) * renderScale + scriptOffsetY;
+  const startX = (padPt + (isNative ? 0 : 2)) * renderScale;
+  const startY = (padPt + (isNative ? 0 : 1)) * renderScale + scriptOffsetY;
 
   wrappedLines.forEach((line, idx) => {
     if (!line) return;

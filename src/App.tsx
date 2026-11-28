@@ -17,6 +17,9 @@ import {
   Globe,
   Mail,
   ExternalLink,
+  Search,
+  ChevronUp,
+  ChevronDown,
 } from 'lucide-react';
 import type {
   Annotation,
@@ -24,6 +27,7 @@ import type {
   NativeImageItem,
   PageState,
   SavedSignature,
+  SearchMatch,
   ToolStyleDefaults,
   ToolType,
   WorkspaceTab,
@@ -37,6 +41,7 @@ import {
   loadPdfDocument,
   printPdfBytes,
   savePdfToDevice,
+  searchPdfDocument,
   type PdfJsDocument,
 } from './utils/pdfEngine';
 import { LandingUpload } from './components/LandingUpload';
@@ -170,6 +175,15 @@ export default function App() {
   const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
+  // PDF Text Search state (Ctrl+F)
+  const [isSearchOpen, setIsSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchCaseSensitive, setSearchCaseSensitive] = useState(false);
+  const [searchMatches, setSearchMatches] = useState<SearchMatch[]>([]);
+  const [activeSearchIdx, setActiveSearchIdx] = useState(0);
+  const [isSearching, setIsSearching] = useState(false);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
   const [savedSignatures, setSavedSignatures] = useState<SavedSignature[]>(loadStoredSignatures);
 
   const headerFileInputRef = useRef<HTMLInputElement>(null);
@@ -257,6 +271,10 @@ export default function App() {
         setSelectedNativeImage(null);
         setActiveTool('select');
         setActiveTab('editor');
+        setIsSearchOpen(false);
+        setSearchQuery('');
+        setSearchMatches([]);
+        setActiveSearchIdx(0);
 
         // Auto fit width on narrow/mobile screens so PDF is never clipped on initial load
         const firstW = nextPages[0]?.width || 595;
@@ -332,6 +350,10 @@ export default function App() {
     setSelectedNativeImage(null);
     setMobileInspectorOpen(false);
     setIsExitModalOpen(false);
+    setIsSearchOpen(false);
+    setSearchQuery('');
+    setSearchMatches([]);
+    setActiveSearchIdx(0);
   }, [pdfDoc]);
 
   const handleExitDocument = useCallback(() => {
@@ -606,7 +628,6 @@ export default function App() {
             };
 
             handleAddMultipleAnnotations([maskAnn, newImgAnn], newImgAnn.id);
-            setActiveTool('select');
             showToast('Gambar PDF diganti. Seret untuk memindahkan atau tarik titik untuk ubah ukuran.');
           }
 
@@ -1017,6 +1038,24 @@ export default function App() {
         return;
       }
 
+      // Ctrl+F / Cmd+F opens & focuses in-app PDF text search (even from inside inputs or other tabs)
+      if (mod && lower === 'f' && pdfBytes) {
+        e.preventDefault();
+        setActiveTab('editor');
+        setIsSearchOpen(true);
+        requestAnimationFrame(() => {
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        });
+        return;
+      }
+
+      if (e.key === 'Escape' && isSearchOpen) {
+        e.preventDefault();
+        setIsSearchOpen(false);
+        return;
+      }
+
       // File shortcuts work even outside editor tab
       if (mod && lower === 'o') {
         e.preventDefault();
@@ -1145,7 +1184,97 @@ export default function App() {
     handlePrint,
     applyScopedPdfZoom,
     isAboutModalOpen,
+    isSearchOpen,
   ]);
+
+  const handleOpenSearch = useCallback(() => {
+    if (!pdfBytes) return;
+    setActiveTab('editor');
+    setIsSearchOpen(true);
+    requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    });
+  }, [pdfBytes]);
+
+  const handleToggleSearch = useCallback(() => {
+    if (!pdfBytes) return;
+    if (isSearchOpen && activeTab === 'editor') {
+      setIsSearchOpen(false);
+    } else {
+      handleOpenSearch();
+    }
+  }, [pdfBytes, isSearchOpen, activeTab, handleOpenSearch]);
+
+  const handleStepSearchMatch = useCallback(
+    (delta: 1 | -1) => {
+      if (searchMatches.length === 0) return;
+      setActiveSearchIdx((prev) => (prev + delta + searchMatches.length) % searchMatches.length);
+    },
+    [searchMatches.length]
+  );
+
+  // Run multi-page PDF text search whenever query or options change
+  useEffect(() => {
+    if (!isSearchOpen || !searchQuery.trim() || pages.length === 0) {
+      setSearchMatches([]);
+      setActiveSearchIdx(0);
+      setIsSearching(false);
+      return;
+    }
+
+    let cancelled = false;
+    setIsSearching(true);
+    const timer = window.setTimeout(() => {
+      searchPdfDocument(pdfDoc, pages, annotations, searchQuery, {
+        caseSensitive: searchCaseSensitive,
+      })
+        .then((results) => {
+          if (cancelled) return;
+          setSearchMatches(results);
+          setActiveSearchIdx(0);
+          setIsSearching(false);
+        })
+        .catch(() => {
+          if (cancelled) return;
+          setSearchMatches([]);
+          setIsSearching(false);
+        });
+    }, 90);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [isSearchOpen, searchQuery, searchCaseSensitive, pdfDoc, pages, annotations]);
+
+  const activeSearchMatch =
+    isSearchOpen && searchMatches.length > 0
+      ? searchMatches[Math.min(activeSearchIdx, searchMatches.length - 1)]
+      : null;
+
+  // Smoothly scroll PDF desk to keep the active search match centered
+  useEffect(() => {
+    if (!activeSearchMatch || activeTab !== 'editor') return;
+    setActivePageId(activeSearchMatch.pageId);
+    const raf = requestAnimationFrame(() => {
+      const el = document.getElementById(`search-match-${activeSearchMatch.id}`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [activeSearchMatch, activeTab]);
+
+  const searchMatchesByPage = useMemo(() => {
+    const map: Record<string, SearchMatch[]> = {};
+    if (!isSearchOpen || searchMatches.length === 0) return map;
+    for (const m of searchMatches) {
+      if (!map[m.pageId]) map[m.pageId] = [];
+      map[m.pageId].push(m);
+    }
+    return map;
+  }, [isSearchOpen, searchMatches]);
 
   const annotationCounts = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -1352,6 +1481,8 @@ export default function App() {
           onCopy={handleCopy}
           onCut={handleCut}
           onPaste={handlePaste}
+          isSearchOpen={isSearchOpen}
+          onToggleSearch={handleToggleSearch}
           onOpenMobileInspector={() => setMobileInspectorOpen(true)}
           showInspectorTrigger={hasDocument && activeTab === 'editor'}
         />
@@ -1376,6 +1507,7 @@ export default function App() {
                 onSelectTool={(tool) => {
                   setActiveTool(tool);
                   if (tool !== 'select' && tool !== 'editImage') setSelectedAnnotationId(null);
+                  if (tool !== 'editImage') setSelectedNativeImage(null);
                 }}
                 onOpenSignatureModal={() => setIsSignatureModalOpen(true)}
                 onInsertImageFile={handleInsertImageFile}
@@ -1400,8 +1532,108 @@ export default function App() {
                   onAddBlankPage={handleAddBlankPage}
                 />
 
-                {/* Central Scrollable PDF Desk + Contextual Image Bar + Scoped Floating Zoom Controls */}
+                {/* Central Scrollable PDF Desk + Search Bar + Contextual Image Bar + Scoped Floating Zoom Controls */}
                 <div className="relative flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
+                  {/* PDF Text Search Bar (Ctrl+F) */}
+                  {isSearchOpen && (
+                    <div
+                      role="search"
+                      aria-label="Cari teks di dalam PDF"
+                      className="shrink-0 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-3 sm:px-4 py-2 flex flex-wrap items-center gap-2 z-20 shadow-xs"
+                    >
+                      <div className="relative flex-1 min-w-[160px] max-w-md flex items-center">
+                        <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 pointer-events-none" />
+                        <input
+                          ref={searchInputRef}
+                          type="text"
+                          value={searchQuery}
+                          onChange={(e) => setSearchQuery(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              handleStepSearchMatch(e.shiftKey ? -1 : 1);
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              setIsSearchOpen(false);
+                            }
+                          }}
+                          placeholder="Cari teks di PDF... (Enter untuk lanjut)"
+                          className="w-full pl-8 pr-7 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-blue-600"
+                        />
+                        {searchQuery && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSearchQuery('');
+                              searchInputRef.current?.focus();
+                            }}
+                            aria-label="Hapus kata pencarian"
+                            className="absolute right-1.5 p-0.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 min-w-[64px] text-center">
+                          {!searchQuery.trim()
+                            ? 'Ctrl+F'
+                            : isSearching
+                              ? 'Mencari...'
+                              : searchMatches.length > 0
+                                ? `${Math.min(activeSearchIdx + 1, searchMatches.length)} / ${searchMatches.length}`
+                                : '0 hasil'}
+                        </span>
+
+                        <button
+                          type="button"
+                          onClick={() => setSearchCaseSensitive((v) => !v)}
+                          aria-pressed={searchCaseSensitive}
+                          title="Cocokkan huruf besar/kecil (Case Sensitive)"
+                          className={`px-2 py-1 rounded text-[11px] font-semibold border transition-colors ${
+                            searchCaseSensitive
+                              ? 'bg-blue-700 text-white border-blue-700'
+                              : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          Aa
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={searchMatches.length === 0}
+                          onClick={() => handleStepSearchMatch(-1)}
+                          title="Hasil sebelumnya (Shift+Enter)"
+                          aria-label="Hasil sebelumnya"
+                          className="p-1.5 rounded border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35 transition-colors"
+                        >
+                          <ChevronUp className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={searchMatches.length === 0}
+                          onClick={() => handleStepSearchMatch(1)}
+                          title="Hasil berikutnya (Enter)"
+                          aria-label="Hasil berikutnya"
+                          className="p-1.5 rounded border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35 transition-colors"
+                        >
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => setIsSearchOpen(false)}
+                          title="Tutup pencarian (Esc)"
+                          aria-label="Tutup pencarian"
+                          className="p-1.5 rounded text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Contextual Image Action / Hint Bar inside PDF Window */}
                   {(selectedNativeImage ||
                     selectedAnnotation?.type === 'image' ||
@@ -1506,6 +1738,8 @@ export default function App() {
                           onSelectedNativeImageChange={setSelectedNativeImage}
                           onSwitchToSelect={() => setActiveTool('select')}
                           onPageVisible={setActivePageId}
+                          searchMatches={searchMatchesByPage[page.id] || []}
+                          activeSearchMatchId={activeSearchMatch?.id ?? null}
                         />
                       ))}
                     </div>

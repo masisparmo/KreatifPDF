@@ -7,6 +7,7 @@ import type {
   NativeImageItem,
   PageState,
   Point,
+  SearchMatch,
   TextAnnotation,
   TextSpanItem,
   ToolStyleDefaults,
@@ -18,12 +19,14 @@ import {
   extractNativeImageDataUrl,
   extractPageImages,
   extractPageTextSpans,
+  isLoadedDocumentFont,
   renderPageToCanvas,
+  sampleNativeTextAppearance,
   type PdfJsDocument,
 } from '../utils/pdfEngine';
 import {
+  getAnnotationFontCss,
   getBrushPaddingPt,
-  getFontCssFamily,
   renderBrushStrokeToCanvas,
 } from '../utils/brushEngine';
 
@@ -49,6 +52,8 @@ interface PdfPageCanvasProps {
   ) => void;
   onSwitchToSelect: () => void;
   onPageVisible?: (pageId: string) => void;
+  searchMatches?: SearchMatch[];
+  activeSearchMatchId?: string | null;
 }
 
 type ResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
@@ -182,6 +187,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   onSelectedNativeImageChange,
   onSwitchToSelect,
   onPageVisible,
+  searchMatches = [],
+  activeSearchMatchId = null,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -292,7 +299,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   }, [selectedAnnotationId]);
 
   useEffect(() => {
-    if (activeTool !== 'select' && activeTool !== 'editImage') {
+    if (activeTool !== 'editImage') {
       setSelectedNativeImageId(null);
     }
   }, [activeTool]);
@@ -346,12 +353,12 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   }, [annotations]);
 
   const visibleNativeImages = useMemo(() => {
+    if (activeTool !== 'editImage') return [];
     return nativeImages.filter((img) => {
       if (maskedNativeIds.has(img.id)) return false;
       // Never let a full-page scanned background swallow clicks or area selection
       if (img.isFullPageBg) return false;
-      if (activeTool === 'editImage' || activeTool === 'select') return true;
-      return false;
+      return true;
     });
   }, [nativeImages, maskedNativeIds, activeTool]);
 
@@ -469,24 +476,43 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
 
   const handleNativeSpanClick = (span: TextSpanItem, e: React.MouseEvent) => {
     e.stopPropagation();
+
+    // Sample the exact text ink color, cover background color, and visual stroke weight directly from the rendered PDF canvas
+    const sampled = sampleNativeTextAppearance(
+      canvasRef.current,
+      span,
+      pageState.width,
+      pageState.height
+    );
+    const detectedBold = span.weightKnown ? span.bold : sampled.visualBold;
+    const loadedNativeFont =
+      span.nativeFontName && isLoadedDocumentFont(span.nativeFontName)
+        ? span.nativeFontName
+        : undefined;
+
     const newAnn: TextAnnotation = {
       id: createId('txtedit'),
       pageId: pageState.id,
       type: 'text',
-      x: Math.max(0, span.x - 2),
-      y: Math.max(0, span.y - 1),
-      width: Math.max(span.width + 24, 90),
-      height: Math.max(span.height + 4, span.fontSize * 1.4),
+      x: Math.max(0, span.x),
+      y: Math.max(0, span.y),
+      width: Math.max(span.width + Math.max(12, span.fontSize * 0.55), 48),
+      height: Math.max(span.height, span.fontSize * 1.1),
       text: span.str,
       fontSize: span.fontSize,
-      fontFamily: styleDefaults.fontFamily,
-      bold: styleDefaults.bold,
-      italic: styleDefaults.italic,
-      underline: styleDefaults.underline,
-      script: styleDefaults.script,
-      shadow: styleDefaults.shadow,
-      color: '#0F172A',
-      backgroundColor: '#FFFFFF',
+      fontFamily: span.fontFamily,
+      nativeFontName: loadedNativeFont,
+      nativeFontCssFallback: span.nativeFontCssFallback,
+      nativeFontLabel: span.nativeFontLabel,
+      nativeFontBold: loadedNativeFont ? detectedBold : undefined,
+      nativeFontItalic: loadedNativeFont ? span.italic : undefined,
+      bold: detectedBold,
+      italic: span.italic,
+      underline: false,
+      script: 'normal',
+      shadow: false,
+      color: sampled.textColor,
+      backgroundColor: sampled.backgroundColor,
       opacity: 1,
       strokeWidth: 1,
       isNativeReplacement: true,
@@ -901,7 +927,6 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
             replacedNativeImageId: regionId,
           };
           onAddMultipleAnnotations([maskAnn, liftedImg], liftedImg.id);
-          onSwitchToSelect();
         }
       }
       setDragState({ kind: 'none' });
@@ -1002,6 +1027,32 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         style={{ width: cssW, height: cssH }}
       >
         <canvas ref={canvasRef} className="block pointer-events-none" />
+
+        {/* PDF Text Search Highlights Layer */}
+        {searchMatches.length > 0 && (
+          <div className="pointer-events-none absolute inset-0 z-25 overflow-hidden">
+            {searchMatches.map((m) => {
+              const isCurrent = m.id === activeSearchMatchId;
+              return (
+                <div
+                  key={m.id}
+                  id={`search-match-${m.id}`}
+                  style={{
+                    left: m.x * zoom,
+                    top: m.y * zoom,
+                    width: m.width * zoom,
+                    height: m.height * zoom,
+                  }}
+                  className={`absolute rounded-[2px] transition-colors ${
+                    isCurrent
+                      ? 'bg-orange-400/55 ring-2 ring-orange-600 shadow-xs'
+                      : 'bg-amber-300/45 ring-1 ring-amber-500/70'
+                  }`}
+                />
+              );
+            })}
+          </div>
+        )}
 
         <div
           ref={overlayRef}
@@ -1342,15 +1393,19 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
               const textStyle: React.CSSProperties = {
                 color: ann.color,
                 fontSize: displayFontSize,
-                fontFamily: getFontCssFamily(ann.fontFamily),
+                fontFamily: getAnnotationFontCss(ann),
                 fontWeight: ann.bold ? 700 : 400,
                 fontStyle: ann.italic ? 'italic' : 'normal',
+                fontSynthesis: ann.nativeFontName ? 'none' : undefined,
                 textDecoration: ann.underline ? 'underline' : 'none',
                 textShadow: ann.shadow ? '1.6px 1.6px 3.2px rgba(15, 23, 42, 0.42)' : 'none',
                 opacity: ann.opacity,
                 paddingTop: scriptPaddingTop,
                 transform: scriptTranslateY ? `translateY(${scriptTranslateY}px)` : undefined,
               };
+              const textSpacingClass = ann.isNativeReplacement
+                ? 'px-0 leading-[1.12]'
+                : 'px-0.5 leading-[1.25]';
 
               return (
                 <div
@@ -1388,12 +1443,12 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                         e.stopPropagation();
                         if (e.key === 'Escape') setEditingId(null);
                       }}
-                      className="w-full h-full resize-none bg-transparent outline-none px-0.5 leading-[1.25] overflow-hidden"
+                      className={`w-full h-full resize-none bg-transparent outline-none overflow-hidden ${textSpacingClass}`}
                       style={textStyle}
                     />
                   ) : (
                     <div
-                      className="w-full h-full px-0.5 leading-[1.25] whitespace-pre-wrap break-words overflow-hidden cursor-move"
+                      className={`w-full h-full whitespace-pre-wrap break-words overflow-hidden cursor-move ${textSpacingClass}`}
                       style={textStyle}
                     >
                       {ann.text || (
