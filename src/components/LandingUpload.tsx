@@ -15,6 +15,7 @@ interface LandingUploadProps {
   onFileSelected: (file: File) => void;
   onLoadSample: () => void;
   onNewDocument: () => void;
+  onOpenAbout?: () => void;
   isLoading: boolean;
   errorMessage: string | null;
 }
@@ -23,6 +24,7 @@ export const LandingUpload: React.FC<LandingUploadProps> = ({
   onFileSelected,
   onLoadSample,
   onNewDocument,
+  onOpenAbout,
   isLoading,
   errorMessage,
 }) => {
@@ -259,6 +261,39 @@ export const LandingUpload: React.FC<LandingUploadProps> = ({
             </div>
           </div>
         </section>
+
+        {/* Quiet Landing Footer */}
+        <footer className="mt-14 pt-6 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs text-slate-500 dark:text-slate-400">
+          <p>
+            <span className="font-semibold text-slate-700 dark:text-slate-200">Kreatif PDF</span> ·
+            Developer: Ir. Isparmo, S.T., IPM., ASEAN Eng.
+          </p>
+          <div className="flex flex-wrap items-center gap-4">
+            <a
+              href="https://www.isparmo.com"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="hover:text-blue-700 dark:hover:text-blue-400 transition-colors"
+            >
+              www.isparmo.com
+            </a>
+            <a
+              href="mailto:mail@isparmo.com"
+              className="hover:text-blue-700 dark:hover:text-blue-400 transition-colors"
+            >
+              mail@isparmo.com
+            </a>
+            {onOpenAbout && (
+              <button
+                type="button"
+                onClick={onOpenAbout}
+                className="font-medium text-blue-700 dark:text-blue-400 hover:underline"
+              >
+                About
+              </button>
+            )}
+          </div>
+        </footer>
       </div>
     </main>
   );

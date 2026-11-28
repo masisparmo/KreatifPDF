@@ -12,6 +12,11 @@ import {
   RefreshCw,
   Trash2,
   Image as ImageIcon,
+  Info,
+  User,
+  Globe,
+  Mail,
+  ExternalLink,
 } from 'lucide-react';
 import type {
   Annotation,
@@ -161,6 +166,7 @@ export default function App() {
   const [isSavingPdf, setIsSavingPdf] = useState(false);
   const [isPrinting, setIsPrinting] = useState(false);
   const [isExitModalOpen, setIsExitModalOpen] = useState(false);
+  const [isAboutModalOpen, setIsAboutModalOpen] = useState(false);
   const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
@@ -1006,6 +1012,11 @@ export default function App() {
       const mod = e.ctrlKey || e.metaKey;
       const lower = e.key.toLowerCase();
 
+      if (e.key === 'Escape' && isAboutModalOpen) {
+        setIsAboutModalOpen(false);
+        return;
+      }
+
       // File shortcuts work even outside editor tab
       if (mod && lower === 'o') {
         e.preventDefault();
@@ -1133,6 +1144,7 @@ export default function App() {
     handleQuickSave,
     handlePrint,
     applyScopedPdfZoom,
+    isAboutModalOpen,
   ]);
 
   const annotationCounts = useMemo(() => {
@@ -1234,26 +1246,34 @@ export default function App() {
         ) : (
           <nav
             aria-label="Navigasi utama"
-            className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-400"
+            className="flex items-center gap-3 sm:gap-6 text-xs sm:text-sm font-medium text-slate-600 dark:text-slate-400"
           >
             <a
               href="#fitur"
-              className="hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap shrink-0"
+              className="hidden md:inline-block hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap shrink-0"
             >
               Anotasi &amp; Edit
             </a>
             <a
               href="#fitur"
-              className="hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap shrink-0"
+              className="hidden md:inline-block hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap shrink-0"
             >
               Kompresi PDF
             </a>
             <a
               href="#privasi"
-              className="hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap shrink-0"
+              className="hidden md:inline-block hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap shrink-0"
             >
               Privasi Lokal
             </a>
+            <button
+              type="button"
+              onClick={() => setIsAboutModalOpen(true)}
+              className="inline-flex items-center gap-1 py-1 text-slate-700 dark:text-slate-200 hover:text-blue-700 dark:hover:text-blue-400 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Info className="w-3.5 h-3.5 sm:hidden" />
+              <span>About</span>
+            </button>
           </nav>
         )}
 
@@ -1308,32 +1328,34 @@ export default function App() {
         </div>
       </header>
 
-      {/* Application Menu Bar (File, Edit, Print) — Always Accessible */}
-      <MenuBar
-        hasDocument={hasDocument}
-        fileName={fileName}
-        pageCount={pages.length}
-        fileSizeLabel={pdfBytes ? formatBytes(pdfBytes.byteLength) : '0 B'}
-        annotationCount={annotations.length}
-        canUndo={historyPast.length > 0}
-        canRedo={historyFuture.length > 0}
-        hasSelection={selectedAnnotationId !== null}
-        hasClipboard={clipboard !== null}
-        isPrinting={isPrinting}
-        onNewDocument={handleNewDocument}
-        onOpenFile={handleOpenFile}
-        onQuickSave={handleQuickSave}
-        onSaveAs={() => setIsSaveModalOpen(true)}
-        onPrint={handlePrint}
-        onExitDocument={handleExitDocument}
-        onUndo={handleUndo}
-        onRedo={handleRedo}
-        onCopy={handleCopy}
-        onCut={handleCut}
-        onPaste={handlePaste}
-        onOpenMobileInspector={() => setMobileInspectorOpen(true)}
-        showInspectorTrigger={hasDocument && activeTab === 'editor'}
-      />
+      {/* Application Menu Bar (File, Edit, Print, Undo, Redo) — Shown when a PDF is open */}
+      {hasDocument && (
+        <MenuBar
+          hasDocument={hasDocument}
+          fileName={fileName}
+          pageCount={pages.length}
+          fileSizeLabel={pdfBytes ? formatBytes(pdfBytes.byteLength) : '0 B'}
+          annotationCount={annotations.length}
+          canUndo={historyPast.length > 0}
+          canRedo={historyFuture.length > 0}
+          hasSelection={selectedAnnotationId !== null}
+          hasClipboard={clipboard !== null}
+          isPrinting={isPrinting}
+          onNewDocument={handleNewDocument}
+          onOpenFile={handleOpenFile}
+          onQuickSave={handleQuickSave}
+          onSaveAs={() => setIsSaveModalOpen(true)}
+          onPrint={handlePrint}
+          onExitDocument={handleExitDocument}
+          onUndo={handleUndo}
+          onRedo={handleRedo}
+          onCopy={handleCopy}
+          onCut={handleCut}
+          onPaste={handlePaste}
+          onOpenMobileInspector={() => setMobileInspectorOpen(true)}
+          showInspectorTrigger={hasDocument && activeTab === 'editor'}
+        />
+      )}
 
       {/* Main Content */}
       {!hasDocument ? (
@@ -1341,6 +1363,7 @@ export default function App() {
           onFileSelected={handleFileSelected}
           onLoadSample={handleLoadSample}
           onNewDocument={handleNewDocument}
+          onOpenAbout={() => setIsAboutModalOpen(true)}
           isLoading={isLoadingDoc}
           errorMessage={loadError}
         />
@@ -1671,6 +1694,116 @@ export default function App() {
                 className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors disabled:opacity-50"
               >
                 Simpan &amp; Keluar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* About Application & Developer Modal */}
+      {isAboutModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="about-modal-title"
+          className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-[1px] flex items-center justify-center p-4"
+          onClick={() => setIsAboutModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="p-2 rounded-lg bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-400 shrink-0">
+                  <Info className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <h2
+                    id="about-modal-title"
+                    className="text-base font-bold text-slate-900 dark:text-slate-50 truncate"
+                  >
+                    Tentang Kreatif PDF
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Editor PDF Mandiri Berbasis Browser
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsAboutModalOpen(false)}
+                aria-label="Tutup jendela About"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="px-6 py-5 space-y-5">
+              <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                <strong className="text-slate-900 dark:text-slate-100">Kreatif PDF</strong> adalah
+                aplikasi web editor PDF mandiri yang berjalan 100% lokal di browser tanpa unggah ke
+                server. Mendukung anotasi, penyuntingan teks dan gambar PDF, 6 jenis kuas pena,
+                tanda tangan digital, pengaturan halaman, cetak, serta kompresi dokumen dengan
+                penyimpanan langsung ke perangkat Anda.
+              </p>
+
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 divide-y divide-slate-200 dark:divide-slate-800">
+                <div className="px-4 py-3 flex items-start gap-3">
+                  <User className="w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <p className="text-[11px] font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                      Developer
+                    </p>
+                    <p className="mt-0.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      Ir. Isparmo, S.T., IPM., ASEAN Eng.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="px-4 py-3 flex items-start gap-3">
+                  <Globe className="w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <p className="text-[11px] font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                      Website
+                    </p>
+                    <a
+                      href="https://www.isparmo.com"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="mt-0.5 inline-flex items-center gap-1.5 text-sm font-medium text-blue-700 dark:text-blue-400 hover:underline break-all"
+                    >
+                      <span>https://www.isparmo.com</span>
+                      <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                    </a>
+                  </div>
+                </div>
+
+                <div className="px-4 py-3 flex items-start gap-3">
+                  <Mail className="w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <p className="text-[11px] font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                      Email
+                    </p>
+                    <a
+                      href="mailto:mail@isparmo.com"
+                      className="mt-0.5 inline-block text-sm font-medium text-blue-700 dark:text-blue-400 hover:underline break-all"
+                    >
+                      mail@isparmo.com
+                    </a>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="px-6 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/80 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setIsAboutModalOpen(false)}
+                className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors"
+              >
+                Tutup
               </button>
             </div>
           </div>
