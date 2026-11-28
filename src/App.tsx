@@ -170,12 +170,7 @@ export default function App() {
   const replaceImageInputRef = useRef<HTMLInputElement>(null);
   const replaceTargetRef = useRef<ReplaceImageTarget | null>(null);
   const deskRef = useRef<HTMLElement>(null);
-  const pinchRef = useRef<{
-    startDist: number;
-    startZoom: number;
-    midX: number;
-    midY: number;
-  } | null>(null);
+  const pagesWrapperRef = useRef<HTMLDivElement>(null);
   const toastTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -867,67 +862,139 @@ export default function App() {
     };
   }, []);
 
-  // Scoped non-passive Wheel + 2-Finger Pinch-to-Zoom strictly on the PDF viewer window
+  // Scoped PDF-window-only Zoom:
+  // - Desktop: explicit Ctrl/Cmd + Wheel inside PDF window
+  // - Mobile/Tablet: deliberate 2-finger pinch (cubit) with 16px deadzone & scroll-vs-pinch check,
+  //   GPU-smooth CSS transform preview while pinching, and single crisp canvas re-render on release.
+  //   1-finger scrolling (vertical & horizontal) is 100% untouched and NEVER triggers zoom.
   useEffect(() => {
     const desk = deskRef.current;
     if (!desk || activeTab !== 'editor') return;
 
-    const handleWheel = (e: WheelEvent) => {
-      if (e.ctrlKey || e.metaKey) {
-        e.preventDefault();
-        e.stopPropagation();
-        const factor = e.deltaY < 0 ? 1.12 : 0.89;
-        applyScopedPdfZoom(zoomRef.current * factor, e.clientX, e.clientY);
+    type PinchSession = {
+      startDist: number;
+      startMidX: number;
+      startMidY: number;
+      lastMidX: number;
+      lastMidY: number;
+      startZoom: number;
+      liveScale: number;
+      active: boolean;
+    };
+
+    let pinch: PinchSession | null = null;
+
+    const resetWrapperPreview = () => {
+      const wrapper = pagesWrapperRef.current;
+      if (wrapper) {
+        wrapper.style.transform = '';
+        wrapper.style.transformOrigin = '';
+        wrapper.style.willChange = '';
       }
+    };
+
+    const handleWheel = (e: WheelEvent) => {
+      // Only zoom when user explicitly holds Ctrl/Cmd; normal wheel/touchpad scroll never zooms
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (Math.abs(e.deltaY) < 2) return;
+      const step = Math.max(-0.08, Math.min(0.08, -e.deltaY * 0.002));
+      applyScopedPdfZoom(zoomRef.current * (1 + step), e.clientX, e.clientY);
     };
 
     const handleTouchStart = (e: TouchEvent) => {
       if (e.touches.length === 2) {
-        e.preventDefault();
         const t0 = e.touches[0];
         const t1 = e.touches[1];
-        pinchRef.current = {
+        const midX = (t0.clientX + t1.clientX) / 2;
+        const midY = (t0.clientY + t1.clientY) / 2;
+        pinch = {
           startDist: Math.hypot(t0.clientX - t1.clientX, t0.clientY - t1.clientY),
+          startMidX: midX,
+          startMidY: midY,
+          lastMidX: midX,
+          lastMidY: midY,
           startZoom: zoomRef.current,
-          midX: (t0.clientX + t1.clientX) / 2,
-          midY: (t0.clientY + t1.clientY) / 2,
+          liveScale: 1,
+          active: false,
         };
+      } else if (e.touches.length === 1) {
+        // Pure 1-finger scroll — never interfere
+        if (pinch?.active) {
+          resetWrapperPreview();
+        }
+        pinch = null;
       }
     };
 
     const handleTouchMove = (e: TouchEvent) => {
-      if (e.touches.length === 2 && pinchRef.current) {
-        e.preventDefault();
-        const t0 = e.touches[0];
-        const t1 = e.touches[1];
-        const dist = Math.hypot(t0.clientX - t1.clientX, t0.clientY - t1.clientY);
-        if (pinchRef.current.startDist > 10) {
-          const ratio = dist / pinchRef.current.startDist;
-          const midX = (t0.clientX + t1.clientX) / 2;
-          const midY = (t0.clientY + t1.clientY) / 2;
-          applyScopedPdfZoom(pinchRef.current.startZoom * ratio, midX, midY);
+      if (e.touches.length !== 2 || !pinch) return;
+
+      const t0 = e.touches[0];
+      const t1 = e.touches[1];
+      const dist = Math.hypot(t0.clientX - t1.clientX, t0.clientY - t1.clientY);
+      const midX = (t0.clientX + t1.clientX) / 2;
+      const midY = (t0.clientY + t1.clientY) / 2;
+
+      if (!pinch.active) {
+        const distDelta = Math.abs(dist - pinch.startDist);
+        const panDelta = Math.hypot(midX - pinch.startMidX, midY - pinch.startMidY);
+        // Require clear pinch/spread intent (16px finger separation change, dominant over parallel pan)
+        if (pinch.startDist >= 24 && distDelta >= 16 && distDelta > panDelta * 0.45) {
+          pinch.active = true;
+          pinch.startDist = Math.max(24, dist);
+          pinch.startMidX = midX;
+          pinch.startMidY = midY;
+        } else {
+          return;
         }
+      }
+
+      // Deliberate pinch active: prevent browser zoom/scroll & apply smooth 60fps CSS preview on PDF pages only
+      e.preventDefault();
+      const targetZoom = clampZoom(pinch.startZoom * (dist / pinch.startDist));
+      const liveScale = targetZoom / pinch.startZoom;
+      pinch.liveScale = liveScale;
+      pinch.lastMidX = midX;
+      pinch.lastMidY = midY;
+
+      const wrapper = pagesWrapperRef.current;
+      if (wrapper) {
+        const deskRect = desk.getBoundingClientRect();
+        const originX = desk.scrollLeft + (midX - deskRect.left);
+        const originY = desk.scrollTop + (midY - deskRect.top);
+        wrapper.style.transformOrigin = `${originX}px ${originY}px`;
+        wrapper.style.transform = `scale(${liveScale})`;
+        wrapper.style.willChange = 'transform';
       }
     };
 
-    const handleTouchEnd = (e: TouchEvent) => {
-      if (e.touches.length < 2) {
-        pinchRef.current = null;
+    const finishPinch = (e: TouchEvent) => {
+      if (!pinch || e.touches.length >= 2) return;
+      const completed = pinch;
+      pinch = null;
+      resetWrapperPreview();
+
+      if (completed.active && Math.abs(completed.liveScale - 1) > 0.01) {
+        const finalZoom = clampZoom(completed.startZoom * completed.liveScale);
+        applyScopedPdfZoom(finalZoom, completed.lastMidX, completed.lastMidY);
       }
     };
 
     desk.addEventListener('wheel', handleWheel, { passive: false });
-    desk.addEventListener('touchstart', handleTouchStart, { passive: false });
+    desk.addEventListener('touchstart', handleTouchStart, { passive: true });
     desk.addEventListener('touchmove', handleTouchMove, { passive: false });
-    desk.addEventListener('touchend', handleTouchEnd);
-    desk.addEventListener('touchcancel', handleTouchEnd);
+    desk.addEventListener('touchend', finishPinch);
+    desk.addEventListener('touchcancel', finishPinch);
 
     return () => {
+      resetWrapperPreview();
       desk.removeEventListener('wheel', handleWheel);
       desk.removeEventListener('touchstart', handleTouchStart);
       desk.removeEventListener('touchmove', handleTouchMove);
-      desk.removeEventListener('touchend', handleTouchEnd);
-      desk.removeEventListener('touchcancel', handleTouchEnd);
+      desk.removeEventListener('touchend', finishPinch);
+      desk.removeEventListener('touchcancel', finishPinch);
     };
   }, [activeTab, pdfBytes, applyScopedPdfZoom]);
 
@@ -1384,7 +1451,10 @@ export default function App() {
                     ref={deskRef}
                     className="flex-1 bg-slate-200/75 dark:bg-slate-950 overflow-auto studio-scroll overscroll-contain touch-pan-x touch-pan-y"
                   >
-                    <div className="w-fit min-w-full flex flex-col items-center gap-8 px-4 sm:px-8 pt-6 pb-20">
+                    <div
+                      ref={pagesWrapperRef}
+                      className="w-fit min-w-full flex flex-col items-center gap-8 px-4 sm:px-8 pt-6 pb-20"
+                    >
                       {pages.map((page, index) => (
                         <PdfPageCanvas
                           key={page.id}
