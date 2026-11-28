@@ -1,0 +1,1707 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { MessageSquare, Trash2, RefreshCw } from 'lucide-react';
+import type {
+  Annotation,
+  FreehandAnnotation,
+  ImageAnnotation,
+  NativeImageItem,
+  PageState,
+  Point,
+  TextAnnotation,
+  TextSpanItem,
+  ToolStyleDefaults,
+  ToolType,
+} from '../types/pdf';
+import {
+  createId,
+  cropCanvasRegionSync,
+  extractNativeImageDataUrl,
+  extractPageImages,
+  extractPageTextSpans,
+  renderPageToCanvas,
+  type PdfJsDocument,
+} from '../utils/pdfEngine';
+import {
+  getBrushPaddingPt,
+  getFontCssFamily,
+  renderBrushStrokeToCanvas,
+} from '../utils/brushEngine';
+
+interface PdfPageCanvasProps {
+  pdfDoc: PdfJsDocument | null;
+  pageState: PageState;
+  pageNumber: number;
+  zoom: number;
+  activeTool: ToolType;
+  styleDefaults: ToolStyleDefaults;
+  annotations: Annotation[];
+  selectedAnnotationId: string | null;
+  onSelectAnnotation: (id: string | null) => void;
+  onAddAnnotation: (ann: Annotation) => void;
+  onAddMultipleAnnotations: (anns: Annotation[], selectId?: string | null) => void;
+  onUpdateAnnotation: (id: string, patch: Partial<Annotation>, recordHistory?: boolean) => void;
+  onDeleteAnnotation: (id: string) => void;
+  onRequestReplaceImage: (annotationId: string) => void;
+  onRequestReplaceNativeImage: (pageId: string, nativeImg: NativeImageItem) => void;
+  onDeleteNativeImage: (pageId: string, nativeImg: NativeImageItem) => void;
+  onSelectedNativeImageChange?: (
+    target: { pageId: string; nativeImg: NativeImageItem } | null
+  ) => void;
+  onSwitchToSelect: () => void;
+  onPageVisible?: (pageId: string) => void;
+}
+
+type ResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
+
+const DRAWING_TOOLS = new Set<ToolType>([
+  'freehand',
+  'highlight',
+  'rect',
+  'ellipse',
+  'line',
+  'arrow',
+  'whiteout',
+]);
+
+type DragMode =
+  | { kind: 'none' }
+  | { kind: 'draw'; draft: Annotation; origin: Point }
+  | {
+      kind: 'captureImage';
+      origin: Point;
+      rect: { x: number; y: number; width: number; height: number };
+    }
+  | {
+      kind: 'pendingNativeMove';
+      nativeImg: NativeImageItem;
+      startPointer: Point;
+      pointerId: number;
+    }
+  | { kind: 'move'; id: string; startPointer: Point; initialAnn: Annotation; moved: boolean }
+  | {
+      kind: 'resize';
+      id: string;
+      handle: ResizeHandle;
+      startPointer: Point;
+      initialAnn: Annotation;
+      moved: boolean;
+    };
+
+/**
+ * Renders a single FreehandAnnotation using our 6-brush engine onto a localized HiDPI canvas.
+ */
+const FreehandBrushLayer: React.FC<{
+  ann: FreehandAnnotation;
+  zoom: number;
+  interactive: boolean;
+  isSelected: boolean;
+  onStartMove: (ann: FreehandAnnotation, e: React.PointerEvent) => void;
+}> = ({ ann, zoom, interactive, isSelected, onStartMove }) => {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const brush = ann.brush || 'ballpoint';
+  const padPt = getBrushPaddingPt(brush, ann.strokeWidth);
+
+  const bounds = useMemo(() => {
+    if (ann.points.length === 0) {
+      return { minX: ann.x, minY: ann.y, wPt: 10, hPt: 10 };
+    }
+    const xs = ann.points.map((p) => p.x);
+    const ys = ann.points.map((p) => p.y);
+    const minX = Math.min(...xs) - padPt;
+    const minY = Math.min(...ys) - padPt;
+    const maxX = Math.max(...xs) + padPt;
+    const maxY = Math.max(...ys) + padPt;
+    return {
+      minX,
+      minY,
+      wPt: Math.max(8, maxX - minX),
+      hPt: Math.max(8, maxY - minY),
+    };
+  }, [ann.points, ann.x, ann.y, padPt]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const cssW = Math.max(2, Math.round(bounds.wPt * zoom));
+    const cssH = Math.max(2, Math.round(bounds.hPt * zoom));
+    canvas.width = Math.max(2, Math.round(cssW * dpr));
+    canvas.height = Math.max(2, Math.round(cssH * dpr));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    renderBrushStrokeToCanvas(
+      ctx,
+      ann.points,
+      brush,
+      ann.color,
+      ann.strokeWidth,
+      ann.opacity,
+      zoom * dpr,
+      bounds.minX,
+      bounds.minY
+    );
+  }, [ann.points, brush, ann.color, ann.strokeWidth, ann.opacity, zoom, bounds]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      onPointerDown={(e) => onStartMove(ann, e)}
+      style={{
+        left: bounds.minX * zoom,
+        top: bounds.minY * zoom,
+        width: Math.max(2, Math.round(bounds.wPt * zoom)),
+        height: Math.max(2, Math.round(bounds.hPt * zoom)),
+        pointerEvents: interactive ? 'auto' : 'none',
+      }}
+      className={`absolute block ${
+        isSelected ? 'cursor-move touch-none z-20' : interactive ? 'cursor-move z-10' : 'z-10'
+      }`}
+    />
+  );
+};
+
+export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
+  pdfDoc,
+  pageState,
+  pageNumber,
+  zoom,
+  activeTool,
+  styleDefaults,
+  annotations,
+  selectedAnnotationId,
+  onSelectAnnotation,
+  onAddAnnotation,
+  onAddMultipleAnnotations,
+  onUpdateAnnotation,
+  onDeleteAnnotation,
+  onRequestReplaceImage,
+  onRequestReplaceNativeImage,
+  onDeleteNativeImage,
+  onSelectedNativeImageChange,
+  onSwitchToSelect,
+  onPageVisible,
+}) => {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const overlayRef = useRef<HTMLDivElement>(null);
+
+  const [textSpans, setTextSpans] = useState<TextSpanItem[]>([]);
+  const [nativeImages, setNativeImages] = useState<NativeImageItem[]>([]);
+  const [selectedNativeImageId, setSelectedNativeImageId] = useState<string | null>(null);
+  const preExtractedNativeRef = useRef<
+    Map<string, { dataUrl: string; aspectRatio: number }>
+  >(new Map());
+
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [dragState, setDragState] = useState<DragMode>({ kind: 'none' });
+  const [draftAnn, setDraftAnn] = useState<Annotation | null>(null);
+
+  // Render PDF page canvas
+  useEffect(() => {
+    let cancelled = false;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    renderPageToCanvas(pdfDoc, pageState, canvas, zoom).catch(() => {
+      if (!cancelled) {
+        // Ignore superseded render task
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [pdfDoc, pageState.sourcePageIndex, pageState.extraRotation, pageState.width, pageState.height, zoom]);
+
+  // Extract native PDF text spans when Edit Text tool is active
+  useEffect(() => {
+    if (activeTool !== 'editText' || pageState.sourcePageIndex === null || !pdfDoc) {
+      return;
+    }
+    let cancelled = false;
+    extractPageTextSpans(pdfDoc, pageState.sourcePageIndex, pageState.extraRotation)
+      .then((spans) => {
+        if (!cancelled) setTextSpans(spans);
+      })
+      .catch(() => {
+        if (!cancelled) setTextSpans([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTool, pdfDoc, pageState.sourcePageIndex, pageState.extraRotation]);
+
+  // Extract native embedded PDF images automatically
+  useEffect(() => {
+    if (pageState.sourcePageIndex === null || !pdfDoc) {
+      setNativeImages([]);
+      return;
+    }
+    let cancelled = false;
+    extractPageImages(pdfDoc, pageState.sourcePageIndex, pageState.extraRotation)
+      .then((imgs) => {
+        if (!cancelled) setNativeImages(imgs);
+      })
+      .catch(() => {
+        if (!cancelled) setNativeImages([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [pdfDoc, pageState.sourcePageIndex, pageState.extraRotation]);
+
+  // Clear cached crops when document or page rotation changes
+  useEffect(() => {
+    preExtractedNativeRef.current.clear();
+  }, [pdfDoc, pageState.sourcePageIndex, pageState.extraRotation]);
+
+  // Pre-extract crisp 2.2x PNG dataUrl whenever a native PDF image is selected
+  useEffect(() => {
+    if (!selectedNativeImageId) return;
+    const target = nativeImages.find((img) => img.id === selectedNativeImageId);
+    if (!target) return;
+    if (preExtractedNativeRef.current.has(target.id)) return;
+
+    let cancelled = false;
+    extractNativeImageDataUrl(
+      pdfDoc,
+      target,
+      canvasRef.current,
+      pageState.width,
+      pageState.height,
+      pageState.extraRotation
+    ).then((res) => {
+      if (!cancelled && res.dataUrl.startsWith('data:image/') && res.dataUrl.length > 64) {
+        preExtractedNativeRef.current.set(target.id, res);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    selectedNativeImageId,
+    nativeImages,
+    pdfDoc,
+    pageState.width,
+    pageState.height,
+    pageState.extraRotation,
+  ]);
+
+  useEffect(() => {
+    if (selectedAnnotationId) setSelectedNativeImageId(null);
+  }, [selectedAnnotationId]);
+
+  useEffect(() => {
+    if (activeTool !== 'select' && activeTool !== 'editImage') {
+      setSelectedNativeImageId(null);
+    }
+  }, [activeTool]);
+
+  // Notify parent when a native embedded image is selected/deselected
+  useEffect(() => {
+    if (!onSelectedNativeImageChange) return;
+    if (!selectedNativeImageId) {
+      onSelectedNativeImageChange(null);
+      return;
+    }
+    const found = nativeImages.find((img) => img.id === selectedNativeImageId);
+    if (found) {
+      onSelectedNativeImageChange({ pageId: pageState.id, nativeImg: found });
+    } else {
+      onSelectedNativeImageChange(null);
+    }
+  }, [selectedNativeImageId, nativeImages, pageState.id, onSelectedNativeImageChange]);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || !onPageVisible) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          if (entry.isIntersecting && entry.intersectionRatio > 0.35) {
+            onPageVisible(pageState.id);
+          }
+        });
+      },
+      { threshold: [0.35, 0.65] }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [pageState.id, onPageVisible]);
+
+  useEffect(() => {
+    if (editingId && selectedAnnotationId !== editingId) {
+      setEditingId(null);
+    }
+  }, [selectedAnnotationId, editingId]);
+
+  const maskedNativeIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const ann of annotations) {
+      if (ann.type === 'whiteout' && ann.nativeImageMaskFor) {
+        set.add(ann.nativeImageMaskFor);
+      }
+    }
+    return set;
+  }, [annotations]);
+
+  const visibleNativeImages = useMemo(() => {
+    return nativeImages.filter((img) => {
+      if (maskedNativeIds.has(img.id)) return false;
+      // Never let a full-page scanned background swallow clicks or area selection
+      if (img.isFullPageBg) return false;
+      if (activeTool === 'editImage' || activeTool === 'select') return true;
+      return false;
+    });
+  }, [nativeImages, maskedNativeIds, activeTool]);
+
+  const toPagePoint = (clientX: number, clientY: number): Point => {
+    const rect = overlayRef.current!.getBoundingClientRect();
+    return {
+      x: Math.max(0, Math.min(pageState.width, (clientX - rect.left) / zoom)),
+      y: Math.max(0, Math.min(pageState.height, (clientY - rect.top) / zoom)),
+    };
+  };
+
+  /**
+   * 100% SYNCHRONOUS detach of a native embedded PDF image so pointer capture & dragging/resizing
+   * start in the exact same event tick without ever canceling touch or mouse streams.
+   */
+  const detachAndInteractNativeImageSync = (
+    nativeImg: NativeImageItem,
+    mode: 'move' | 'resize',
+    handle: ResizeHandle | null,
+    startPt: Point,
+    pointerId: number
+  ) => {
+    // Capture pointer synchronously BEFORE unmounting the native image overlay box
+    try {
+      overlayRef.current?.setPointerCapture(pointerId);
+    } catch {
+      // Ignore if pointer already lifted
+    }
+
+    const cached = preExtractedNativeRef.current.get(nativeImg.id);
+    const hasValidCached =
+      Boolean(cached && cached.dataUrl.startsWith('data:image/') && cached.dataUrl.length > 64);
+    const immediate = hasValidCached
+      ? cached!
+      : cropCanvasRegionSync(canvasRef.current, nativeImg, pageState.width, pageState.height);
+
+    if (!immediate.dataUrl.startsWith('data:image/') || immediate.dataUrl.length <= 64) return;
+
+    const maskAnn: Annotation = {
+      id: createId('nmask'),
+      pageId: pageState.id,
+      type: 'whiteout',
+      x: Math.max(0, nativeImg.x - 1),
+      y: Math.max(0, nativeImg.y - 1),
+      width: nativeImg.width + 2,
+      height: nativeImg.height + 2,
+      color: '#FFFFFF',
+      fillColor: '#FFFFFF',
+      opacity: 1,
+      strokeWidth: 0,
+      nativeImageMaskFor: nativeImg.id,
+    };
+
+    const imgAnn: ImageAnnotation = {
+      id: createId('img'),
+      pageId: pageState.id,
+      type: 'image',
+      x: nativeImg.x,
+      y: nativeImg.y,
+      width: nativeImg.width,
+      height: nativeImg.height,
+      dataUrl: immediate.dataUrl,
+      aspectRatio: nativeImg.width / Math.max(1, nativeImg.height),
+      color: '#0F172A',
+      opacity: 1,
+      strokeWidth: 0,
+      replacedNativeImageId: nativeImg.id,
+    };
+
+    setSelectedNativeImageId(null);
+    onAddMultipleAnnotations([maskAnn, imgAnn], imgAnn.id);
+
+    if (mode === 'move') {
+      setDragState({
+        kind: 'move',
+        id: imgAnn.id,
+        startPointer: startPt,
+        initialAnn: imgAnn,
+        moved: false,
+      });
+    } else if (handle) {
+      setDragState({
+        kind: 'resize',
+        id: imgAnn.id,
+        handle,
+        startPointer: startPt,
+        initialAnn: imgAnn,
+        moved: false,
+      });
+    }
+
+    // Background upgrade to 2.2x offscreen crisp crop if not yet cached
+    if (!hasValidCached && pdfDoc) {
+      extractNativeImageDataUrl(
+        pdfDoc,
+        nativeImg,
+        canvasRef.current,
+        pageState.width,
+        pageState.height,
+        pageState.extraRotation
+      )
+        .then((better) => {
+          if (
+            better.dataUrl.startsWith('data:image/') &&
+            better.dataUrl.length > 64 &&
+            better.dataUrl !== immediate.dataUrl
+          ) {
+            preExtractedNativeRef.current.set(nativeImg.id, better);
+            onUpdateAnnotation(imgAnn.id, { dataUrl: better.dataUrl }, false);
+          }
+        })
+        .catch(() => {});
+    }
+  };
+
+  const handleNativeSpanClick = (span: TextSpanItem, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const newAnn: TextAnnotation = {
+      id: createId('txtedit'),
+      pageId: pageState.id,
+      type: 'text',
+      x: Math.max(0, span.x - 2),
+      y: Math.max(0, span.y - 1),
+      width: Math.max(span.width + 24, 90),
+      height: Math.max(span.height + 4, span.fontSize * 1.4),
+      text: span.str,
+      fontSize: span.fontSize,
+      fontFamily: styleDefaults.fontFamily,
+      bold: styleDefaults.bold,
+      italic: styleDefaults.italic,
+      underline: styleDefaults.underline,
+      script: styleDefaults.script,
+      shadow: styleDefaults.shadow,
+      color: '#0F172A',
+      backgroundColor: '#FFFFFF',
+      opacity: 1,
+      strokeWidth: 1,
+      isNativeReplacement: true,
+    };
+    onAddAnnotation(newAnn);
+    onSelectAnnotation(newAnn.id);
+    setEditingId(newAnn.id);
+  };
+
+  const handleOverlayPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+
+    if (activeTool === 'select' || activeTool === 'editText') {
+      onSelectAnnotation(null);
+      setSelectedNativeImageId(null);
+      setEditingId(null);
+      return;
+    }
+
+    const pt = toPagePoint(e.clientX, e.clientY);
+
+    // In Edit Gambar mode, dragging on any visual region lifts vector illustrations / scanned photos
+    if (activeTool === 'editImage') {
+      onSelectAnnotation(null);
+      setSelectedNativeImageId(null);
+      setEditingId(null);
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore capture error
+      }
+      setDragState({
+        kind: 'captureImage',
+        origin: pt,
+        rect: { x: pt.x, y: pt.y, width: 0, height: 0 },
+      });
+      return;
+    }
+
+    if (activeTool === 'text') {
+      const ann: TextAnnotation = {
+        id: createId('txt'),
+        pageId: pageState.id,
+        type: 'text',
+        x: Math.min(pt.x, Math.max(0, pageState.width - 180)),
+        y: Math.min(pt.y, Math.max(0, pageState.height - 34)),
+        width: 210,
+        height: Math.max(32, styleDefaults.fontSize * 1.8),
+        text: 'Teks baru',
+        fontSize: styleDefaults.fontSize,
+        fontFamily: styleDefaults.fontFamily,
+        bold: styleDefaults.bold,
+        italic: styleDefaults.italic,
+        underline: styleDefaults.underline,
+        script: styleDefaults.script,
+        shadow: styleDefaults.shadow,
+        color: styleDefaults.color,
+        backgroundColor: styleDefaults.textBackground ? '#FFFFFF' : 'transparent',
+        opacity: styleDefaults.opacity,
+        strokeWidth: 1,
+      };
+      onAddAnnotation(ann);
+      onSelectAnnotation(ann.id);
+      setEditingId(ann.id);
+      onSwitchToSelect();
+      return;
+    }
+
+    if (activeTool === 'note') {
+      const ann: Annotation = {
+        id: createId('note'),
+        pageId: pageState.id,
+        type: 'note',
+        x: Math.min(pt.x, Math.max(0, pageState.width - 170)),
+        y: Math.min(pt.y, Math.max(0, pageState.height - 84)),
+        width: 175,
+        height: 82,
+        text: 'Tulis catatan revisi di sini...',
+        color: '#D97706',
+        fillColor: '#FEF3C7',
+        opacity: 1,
+        strokeWidth: 1,
+      };
+      onAddAnnotation(ann);
+      onSelectAnnotation(ann.id);
+      setEditingId(ann.id);
+      onSwitchToSelect();
+      return;
+    }
+
+    if (activeTool === 'stamp') {
+      const stampW = 148;
+      const stampH = 44;
+      const stampColors: Record<string, string> = {
+        DISETUJUI: '#15803D',
+        LUNAS: '#15803D',
+        RAHASIA: '#DC2626',
+        REVISI: '#D97706',
+        DRAF: '#475569',
+        SALINAN: '#1D4ED8',
+      };
+      const ann: Annotation = {
+        id: createId('stamp'),
+        pageId: pageState.id,
+        type: 'stamp',
+        label: styleDefaults.stampLabel,
+        x: Math.max(8, Math.min(pt.x - stampW / 2, pageState.width - stampW - 8)),
+        y: Math.max(8, Math.min(pt.y - stampH / 2, pageState.height - stampH - 8)),
+        width: stampW,
+        height: stampH,
+        color: stampColors[styleDefaults.stampLabel] || styleDefaults.color,
+        opacity: 0.9,
+        strokeWidth: 2,
+      };
+      onAddAnnotation(ann);
+      onSelectAnnotation(ann.id);
+      onSwitchToSelect();
+      return;
+    }
+
+    // Drag-to-draw tools
+    e.currentTarget.setPointerCapture(e.pointerId);
+    let draft: Annotation | null = null;
+
+    if (activeTool === 'freehand') {
+      draft = {
+        id: createId('ink'),
+        pageId: pageState.id,
+        type: 'freehand',
+        brush: styleDefaults.penBrush,
+        x: pt.x,
+        y: pt.y,
+        width: 1,
+        height: 1,
+        points: [pt],
+        color: styleDefaults.color,
+        opacity: styleDefaults.opacity,
+        strokeWidth: styleDefaults.strokeWidth,
+      };
+    } else if (activeTool === 'highlight') {
+      draft = {
+        id: createId('hl'),
+        pageId: pageState.id,
+        type: 'highlight',
+        x: pt.x,
+        y: pt.y,
+        width: 2,
+        height: 16,
+        color: styleDefaults.highlightColor,
+        opacity: 0.42,
+        strokeWidth: 0,
+      };
+    } else if (activeTool === 'rect' || activeTool === 'ellipse') {
+      draft = {
+        id: createId(activeTool),
+        pageId: pageState.id,
+        type: activeTool,
+        x: pt.x,
+        y: pt.y,
+        width: 2,
+        height: 2,
+        color: styleDefaults.color,
+        fillColor: styleDefaults.fillColor,
+        opacity: styleDefaults.opacity,
+        strokeWidth: styleDefaults.strokeWidth,
+      };
+    } else if (activeTool === 'whiteout') {
+      draft = {
+        id: createId('wo'),
+        pageId: pageState.id,
+        type: 'whiteout',
+        x: pt.x,
+        y: pt.y,
+        width: 2,
+        height: 2,
+        color: '#FFFFFF',
+        fillColor: '#FFFFFF',
+        opacity: 1,
+        strokeWidth: 0,
+      };
+    } else if (activeTool === 'line' || activeTool === 'arrow') {
+      draft = {
+        id: createId(activeTool),
+        pageId: pageState.id,
+        type: activeTool,
+        x: pt.x,
+        y: pt.y,
+        width: 2,
+        height: 2,
+        start: pt,
+        end: pt,
+        color: styleDefaults.color,
+        opacity: styleDefaults.opacity,
+        strokeWidth: styleDefaults.strokeWidth,
+      };
+    }
+
+    if (draft) {
+      setDraftAnn(draft);
+      setDragState({ kind: 'draw', draft, origin: pt });
+    }
+  };
+
+  const handleOverlayPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (dragState.kind === 'none') return;
+    const pt = toPagePoint(e.clientX, e.clientY);
+
+    if (dragState.kind === 'captureImage') {
+      const minX = Math.min(dragState.origin.x, pt.x);
+      const minY = Math.min(dragState.origin.y, pt.y);
+      setDragState({
+        ...dragState,
+        rect: {
+          x: minX,
+          y: minY,
+          width: Math.abs(pt.x - dragState.origin.x),
+          height: Math.abs(pt.y - dragState.origin.y),
+        },
+      });
+      return;
+    }
+
+    if (dragState.kind === 'pendingNativeMove') {
+      const dist = Math.hypot(
+        pt.x - dragState.startPointer.x,
+        pt.y - dragState.startPointer.y
+      );
+      if (dist > 3) {
+        detachAndInteractNativeImageSync(
+          dragState.nativeImg,
+          'move',
+          null,
+          dragState.startPointer,
+          dragState.pointerId
+        );
+      }
+      return;
+    }
+
+    if (dragState.kind === 'draw' && draftAnn) {
+      let updated: Annotation = draftAnn;
+      if (draftAnn.type === 'freehand') {
+        const nextPts = [...draftAnn.points, pt];
+        const xs = nextPts.map((p) => p.x);
+        const ys = nextPts.map((p) => p.y);
+        const minX = Math.min(...xs);
+        const minY = Math.min(...ys);
+        updated = {
+          ...draftAnn,
+          points: nextPts,
+          x: minX,
+          y: minY,
+          width: Math.max(4, Math.max(...xs) - minX),
+          height: Math.max(4, Math.max(...ys) - minY),
+        };
+      } else if (draftAnn.type === 'line' || draftAnn.type === 'arrow') {
+        const minX = Math.min(dragState.origin.x, pt.x);
+        const minY = Math.min(dragState.origin.y, pt.y);
+        updated = {
+          ...draftAnn,
+          start: dragState.origin,
+          end: pt,
+          x: minX,
+          y: minY,
+          width: Math.max(4, Math.abs(pt.x - dragState.origin.x)),
+          height: Math.max(4, Math.abs(pt.y - dragState.origin.y)),
+        };
+      } else {
+        const minX = Math.min(dragState.origin.x, pt.x);
+        const minY = Math.min(dragState.origin.y, pt.y);
+        updated = {
+          ...draftAnn,
+          x: minX,
+          y: minY,
+          width: Math.max(4, Math.abs(pt.x - dragState.origin.x)),
+          height: Math.max(draftAnn.type === 'highlight' ? 14 : 4, Math.abs(pt.y - dragState.origin.y)),
+        };
+      }
+      setDraftAnn(updated);
+      return;
+    }
+
+    if (dragState.kind === 'move') {
+      const dx = pt.x - dragState.startPointer.x;
+      const dy = pt.y - dragState.startPointer.y;
+      if (!dragState.moved && Math.hypot(dx, dy) > 1) {
+        setDragState({ ...dragState, moved: true });
+      }
+      const init = dragState.initialAnn;
+
+      if (init.type === 'freehand') {
+        onUpdateAnnotation(
+          init.id,
+          {
+            x: init.x + dx,
+            y: init.y + dy,
+            points: init.points.map((p) => ({ x: p.x + dx, y: p.y + dy })),
+          },
+          false
+        );
+      } else if (init.type === 'line' || init.type === 'arrow') {
+        onUpdateAnnotation(
+          init.id,
+          {
+            x: init.x + dx,
+            y: init.y + dy,
+            start: { x: init.start.x + dx, y: init.start.y + dy },
+            end: { x: init.end.x + dx, y: init.end.y + dy },
+          },
+          false
+        );
+      } else {
+        onUpdateAnnotation(
+          init.id,
+          {
+            x: Math.max(0, Math.min(pageState.width - init.width, init.x + dx)),
+            y: Math.max(0, Math.min(pageState.height - init.height, init.y + dy)),
+          },
+          false
+        );
+      }
+      return;
+    }
+
+    if (dragState.kind === 'resize') {
+      const dx = pt.x - dragState.startPointer.x;
+      const dy = pt.y - dragState.startPointer.y;
+      if (!dragState.moved && Math.hypot(dx, dy) > 1) {
+        setDragState({ ...dragState, moved: true });
+      }
+      const init = dragState.initialAnn;
+      const h = dragState.handle;
+      let { x, y, width, height } = init;
+
+      const isCorner = h.length === 2;
+      const isImageLike = init.type === 'signature' || init.type === 'image';
+
+      if (h.includes('e')) {
+        width = Math.max(20, init.width + dx);
+      }
+      if (h.includes('w')) {
+        const nextW = Math.max(20, init.width - dx);
+        x = init.x + (init.width - nextW);
+        width = nextW;
+      }
+      if (h.includes('s')) {
+        height = Math.max(16, init.height + dy);
+      }
+      if (h.includes('n')) {
+        const nextH = Math.max(16, init.height - dy);
+        y = init.y + (init.height - nextH);
+        height = nextH;
+      }
+
+      if (isImageLike && isCorner) {
+        const aspect = Math.max(0.15, init.aspectRatio || init.width / Math.max(1, init.height));
+        const nextH = Math.max(18, width / aspect);
+        if (h.includes('n')) {
+          y = init.y + (init.height - nextH);
+        }
+        height = nextH;
+      }
+
+      const patch: Partial<Annotation> = { x, y, width, height };
+      if (isImageLike && !isCorner) {
+        (patch as Partial<ImageAnnotation>).aspectRatio = width / Math.max(1, height);
+      }
+
+      onUpdateAnnotation(init.id, patch, false);
+    }
+  };
+
+  const handleOverlayPointerUp = () => {
+    if (dragState.kind === 'captureImage') {
+      const { rect } = dragState;
+      if (rect.width >= 16 && rect.height >= 16) {
+        const cropped = cropCanvasRegionSync(
+          canvasRef.current,
+          rect,
+          pageState.width,
+          pageState.height
+        );
+        if (cropped.dataUrl) {
+          const regionId = createId('region');
+          const maskAnn: Annotation = {
+            id: createId('nmask'),
+            pageId: pageState.id,
+            type: 'whiteout',
+            x: Math.max(0, rect.x - 1),
+            y: Math.max(0, rect.y - 1),
+            width: rect.width + 2,
+            height: rect.height + 2,
+            color: '#FFFFFF',
+            fillColor: '#FFFFFF',
+            opacity: 1,
+            strokeWidth: 0,
+            nativeImageMaskFor: regionId,
+          };
+          const liftedImg: ImageAnnotation = {
+            id: createId('img'),
+            pageId: pageState.id,
+            type: 'image',
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            dataUrl: cropped.dataUrl,
+            aspectRatio: rect.width / Math.max(1, rect.height),
+            color: '#0F172A',
+            opacity: 1,
+            strokeWidth: 0,
+            replacedNativeImageId: regionId,
+          };
+          onAddMultipleAnnotations([maskAnn, liftedImg], liftedImg.id);
+          onSwitchToSelect();
+        }
+      }
+      setDragState({ kind: 'none' });
+      return;
+    }
+
+    if (dragState.kind === 'draw' && draftAnn) {
+      const isMeaningful =
+        draftAnn.type === 'freehand'
+          ? draftAnn.points.length > 2
+          : draftAnn.width > 6 || draftAnn.height > 6;
+      if (isMeaningful) {
+        onAddAnnotation(draftAnn);
+        if (draftAnn.type !== 'freehand') {
+          onSelectAnnotation(draftAnn.id);
+        }
+      }
+      setDraftAnn(null);
+    } else if ((dragState.kind === 'move' || dragState.kind === 'resize') && dragState.moved) {
+      const current = annotations.find((a) => a.id === dragState.id);
+      if (current) {
+        onUpdateAnnotation(current.id, {}, true);
+      }
+    }
+    setDragState({ kind: 'none' });
+  };
+
+  const startMove = (ann: Annotation, e: React.PointerEvent) => {
+    if (activeTool !== 'select' && activeTool !== 'editText' && activeTool !== 'editImage') return;
+    if (editingId === ann.id) return;
+    e.stopPropagation();
+
+    if (e.pointerType === 'touch' && selectedAnnotationId !== ann.id) {
+      onSelectAnnotation(ann.id);
+      setSelectedNativeImageId(null);
+      return;
+    }
+
+    try {
+      overlayRef.current?.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore capture errors
+    }
+    onSelectAnnotation(ann.id);
+    setSelectedNativeImageId(null);
+    setDragState({
+      kind: 'move',
+      id: ann.id,
+      startPointer: toPagePoint(e.clientX, e.clientY),
+      initialAnn: ann,
+      moved: false,
+    });
+  };
+
+  const startResize = (ann: Annotation, handle: ResizeHandle, e: React.PointerEvent) => {
+    e.stopPropagation();
+    try {
+      overlayRef.current?.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore capture errors
+    }
+    setDragState({
+      kind: 'resize',
+      id: ann.id,
+      handle,
+      startPointer: toPagePoint(e.clientX, e.clientY),
+      initialAnn: ann,
+      moved: false,
+    });
+  };
+
+  const allRenderAnnotations = draftAnn ? [...annotations, draftAnn] : annotations;
+  const isDrawingMode =
+    DRAWING_TOOLS.has(activeTool) || activeTool === 'editImage' || dragState.kind !== 'none';
+
+  const cursorClass =
+    activeTool === 'select'
+      ? 'cursor-default'
+      : activeTool === 'editImage'
+        ? 'cursor-crosshair'
+        : activeTool === 'editText' || activeTool === 'text'
+          ? 'cursor-text'
+          : 'cursor-crosshair';
+
+  const cssW = Math.round(pageState.width * zoom);
+  const cssH = Math.round(pageState.height * zoom);
+  const interactive =
+    activeTool === 'select' || activeTool === 'editText' || activeTool === 'editImage';
+
+  return (
+    <div
+      ref={containerRef}
+      id={`pdf-page-${pageState.id}`}
+      className="flex flex-col items-center shrink-0"
+    >
+      <div
+        className="relative bg-white shadow-md ring-1 ring-slate-300/80 dark:ring-slate-700 select-none"
+        style={{ width: cssW, height: cssH }}
+      >
+        <canvas ref={canvasRef} className="block pointer-events-none" />
+
+        <div
+          ref={overlayRef}
+          onPointerDown={handleOverlayPointerDown}
+          onPointerMove={handleOverlayPointerMove}
+          onPointerUp={handleOverlayPointerUp}
+          onPointerCancel={handleOverlayPointerUp}
+          className={`absolute inset-0 ${
+            isDrawingMode ? 'touch-none' : 'touch-pan-x touch-pan-y'
+          } ${cursorClass}`}
+        >
+          {/* SVG Layer for Shapes, Highlights, Lines, Arrows & Whiteouts */}
+          <svg
+            width={cssW}
+            height={cssH}
+            className="absolute inset-0 pointer-events-none overflow-visible"
+          >
+            {allRenderAnnotations.map((ann) => {
+              const isSelected = ann.id === selectedAnnotationId;
+              const pointerMode = interactive ? 'auto' : 'none';
+
+              if (ann.type === 'whiteout') {
+                const isNativeMask = Boolean(ann.nativeImageMaskFor);
+                return (
+                  <rect
+                    key={ann.id}
+                    x={ann.x * zoom}
+                    y={ann.y * zoom}
+                    width={ann.width * zoom}
+                    height={ann.height * zoom}
+                    fill={ann.fillColor || '#FFFFFF'}
+                    stroke={
+                      isNativeMask
+                        ? 'none'
+                        : isSelected
+                          ? '#1D4ED8'
+                          : 'rgba(148,163,184,0.45)'
+                    }
+                    strokeWidth={isNativeMask ? 0 : isSelected ? 1.5 : 0.75}
+                    strokeDasharray={isNativeMask ? undefined : isSelected ? '4 2' : '2 2'}
+                    style={{
+                      pointerEvents: isNativeMask ? 'none' : pointerMode,
+                      cursor: isNativeMask ? 'default' : 'move',
+                    }}
+                    onPointerDown={isNativeMask ? undefined : (e) => startMove(ann, e)}
+                  />
+                );
+              }
+
+              if (ann.type === 'highlight') {
+                return (
+                  <rect
+                    key={ann.id}
+                    x={ann.x * zoom}
+                    y={ann.y * zoom}
+                    width={ann.width * zoom}
+                    height={ann.height * zoom}
+                    fill={ann.color}
+                    fillOpacity={ann.opacity}
+                    style={{ mixBlendMode: 'multiply', pointerEvents: pointerMode, cursor: 'move' }}
+                    onPointerDown={(e) => startMove(ann, e)}
+                  />
+                );
+              }
+
+              if (ann.type === 'rect') {
+                const hasFill = ann.fillColor && ann.fillColor !== 'transparent';
+                return (
+                  <rect
+                    key={ann.id}
+                    x={ann.x * zoom}
+                    y={ann.y * zoom}
+                    width={ann.width * zoom}
+                    height={ann.height * zoom}
+                    fill={hasFill ? ann.fillColor : 'transparent'}
+                    fillOpacity={hasFill ? ann.opacity * 0.35 : 0}
+                    stroke={ann.color}
+                    strokeOpacity={ann.opacity}
+                    strokeWidth={ann.strokeWidth * zoom}
+                    style={{ pointerEvents: pointerMode, cursor: 'move' }}
+                    onPointerDown={(e) => startMove(ann, e)}
+                  />
+                );
+              }
+
+              if (ann.type === 'ellipse') {
+                const hasFill = ann.fillColor && ann.fillColor !== 'transparent';
+                return (
+                  <ellipse
+                    key={ann.id}
+                    cx={(ann.x + ann.width / 2) * zoom}
+                    cy={(ann.y + ann.height / 2) * zoom}
+                    rx={Math.max(1, (ann.width / 2) * zoom)}
+                    ry={Math.max(1, (ann.height / 2) * zoom)}
+                    fill={hasFill ? ann.fillColor : 'transparent'}
+                    fillOpacity={hasFill ? ann.opacity * 0.35 : 0}
+                    stroke={ann.color}
+                    strokeOpacity={ann.opacity}
+                    strokeWidth={ann.strokeWidth * zoom}
+                    style={{ pointerEvents: pointerMode, cursor: 'move' }}
+                    onPointerDown={(e) => startMove(ann, e)}
+                  />
+                );
+              }
+
+              if (ann.type === 'line' || ann.type === 'arrow') {
+                const sx = ann.start.x * zoom;
+                const sy = ann.start.y * zoom;
+                const ex = ann.end.x * zoom;
+                const ey = ann.end.y * zoom;
+                const angle = Math.atan2(ey - sy, ex - sx);
+                const headLen = Math.max(10, ann.strokeWidth * 4) * zoom;
+                const w1x = ex - headLen * Math.cos(angle - Math.PI / 6);
+                const w1y = ey - headLen * Math.sin(angle - Math.PI / 6);
+                const w2x = ex - headLen * Math.cos(angle + Math.PI / 6);
+                const w2y = ey - headLen * Math.sin(angle + Math.PI / 6);
+
+                return (
+                  <g
+                    key={ann.id}
+                    style={{ pointerEvents: pointerMode, cursor: 'move' }}
+                    onPointerDown={(e) => startMove(ann, e)}
+                  >
+                    <line
+                      x1={sx}
+                      y1={sy}
+                      x2={ex}
+                      y2={ey}
+                      stroke="transparent"
+                      strokeWidth={Math.max(14, ann.strokeWidth * zoom * 3)}
+                    />
+                    <line
+                      x1={sx}
+                      y1={sy}
+                      x2={ex}
+                      y2={ey}
+                      stroke={ann.color}
+                      strokeOpacity={ann.opacity}
+                      strokeWidth={ann.strokeWidth * zoom}
+                      strokeLinecap="round"
+                    />
+                    {ann.type === 'arrow' && (
+                      <polyline
+                        points={`${w1x},${w1y} ${ex},${ey} ${w2x},${w2y}`}
+                        fill="none"
+                        stroke={ann.color}
+                        strokeOpacity={ann.opacity}
+                        strokeWidth={ann.strokeWidth * zoom}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    )}
+                  </g>
+                );
+              }
+
+              return null;
+            })}
+          </svg>
+
+          {/* 6-Brush Freehand Canvas Layers */}
+          {allRenderAnnotations
+            .filter((ann): ann is FreehandAnnotation => ann.type === 'freehand')
+            .map((ann) => (
+              <FreehandBrushLayer
+                key={ann.id}
+                ann={ann}
+                zoom={zoom}
+                interactive={interactive}
+                isSelected={ann.id === selectedAnnotationId}
+                onStartMove={startMove}
+              />
+            ))}
+
+          {/* Edit Gambar Drag-to-Select Marquee (lifts vector graphics / scanned illustrations) */}
+          {dragState.kind === 'captureImage' &&
+            dragState.rect.width > 2 &&
+            dragState.rect.height > 2 && (
+              <div
+                style={{
+                  left: dragState.rect.x * zoom,
+                  top: dragState.rect.y * zoom,
+                  width: dragState.rect.width * zoom,
+                  height: dragState.rect.height * zoom,
+                }}
+                className="pointer-events-none absolute border-2 border-dashed border-blue-600 bg-blue-500/12 z-30"
+              />
+            )}
+
+          {/* Native Embedded PDF Images Layer */}
+          {visibleNativeImages.map((img) => {
+            const isSelected = selectedNativeImageId === img.id;
+            const showDashedGuide = activeTool === 'editImage';
+            const placeToolbarBelow = img.y * zoom < 48;
+
+            return (
+              <div
+                key={img.id}
+                style={{
+                  left: img.x * zoom,
+                  top: img.y * zoom,
+                  width: img.width * zoom,
+                  height: img.height * zoom,
+                }}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  const startPt = toPagePoint(e.clientX, e.clientY);
+
+                  if (!isSelected) {
+                    setSelectedNativeImageId(img.id);
+                    onSelectAnnotation(null);
+                    setEditingId(null);
+
+                    // On mouse, dragging immediately on first click lifts & moves seamlessly
+                    if (e.pointerType !== 'touch') {
+                      try {
+                        overlayRef.current?.setPointerCapture(e.pointerId);
+                      } catch {
+                        // Ignore capture errors
+                      }
+                      setDragState({
+                        kind: 'pendingNativeMove',
+                        nativeImg: img,
+                        startPointer: startPt,
+                        pointerId: e.pointerId,
+                      });
+                    }
+                    return;
+                  }
+
+                  // Already selected: synchronously detach & start moving immediately (works on touch & mouse)
+                  detachAndInteractNativeImageSync(img, 'move', null, startPt, e.pointerId);
+                }}
+                title="Klik gambar untuk menggeser, ubah ukuran, mengganti, atau menghapus"
+                className={`absolute transition-colors ${
+                  isSelected
+                    ? 'ring-2 ring-blue-600 bg-blue-500/8 cursor-move touch-none z-20'
+                    : showDashedGuide
+                      ? 'border-2 border-dashed border-blue-600/80 bg-blue-500/8 hover:bg-blue-500/18 cursor-pointer z-10'
+                      : 'hover:ring-2 hover:ring-blue-500/60 hover:bg-blue-500/5 cursor-pointer z-10'
+                }`}
+              >
+                {showDashedGuide && !isSelected && img.width * zoom > 56 && img.height * zoom > 28 && (
+                  <span className="pointer-events-none absolute top-1 left-1 px-1.5 py-0.5 rounded bg-blue-700/90 text-white text-[10px] font-semibold leading-none shadow-xs">
+                    Gambar
+                  </span>
+                )}
+
+                {isSelected && (
+                  <>
+                    <div
+                      onPointerDown={(e) => e.stopPropagation()}
+                      className={`absolute left-1/2 -translate-x-1/2 flex items-center gap-1 bg-slate-900 text-white px-2 py-1 rounded-lg shadow-xl whitespace-nowrap z-30 ${
+                        placeToolbarBelow ? '-bottom-11' : '-top-11'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onRequestReplaceNativeImage(pageState.id, img);
+                          setSelectedNativeImageId(null);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded hover:bg-white/15 transition-colors"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        Ganti
+                      </button>
+                      <div className="w-px h-4 bg-slate-700" aria-hidden="true" />
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeleteNativeImage(pageState.id, img);
+                          setSelectedNativeImageId(null);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold text-red-300 rounded hover:bg-red-500/25 transition-colors"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Hapus
+                      </button>
+                    </div>
+
+                    <NativeResizeHandles
+                      onStartResize={(handle, e) => {
+                        e.stopPropagation();
+                        const startPt = toPagePoint(e.clientX, e.clientY);
+                        detachAndInteractNativeImageSync(img, 'resize', handle, startPt, e.pointerId);
+                      }}
+                    />
+                  </>
+                )}
+              </div>
+            );
+          })}
+
+          {/* Native PDF Text Hitboxes */}
+          {activeTool === 'editText' &&
+            textSpans.map((span) => (
+              <button
+                key={span.id}
+                type="button"
+                onClick={(e) => handleNativeSpanClick(span, e)}
+                title={`Klik untuk mengedit teks: "${span.str}"`}
+                className="absolute text-left border border-dashed border-blue-500/45 bg-blue-500/6 hover:bg-blue-500/18 hover:border-blue-600 rounded-[2px] transition-colors cursor-text z-10"
+                style={{
+                  left: span.x * zoom,
+                  top: span.y * zoom,
+                  width: Math.max(span.width * zoom, 10),
+                  height: Math.max(span.height * zoom, 10),
+                }}
+              />
+            ))}
+
+          {/* HTML Layer for Rich Text, Sticky Notes, Stamps, Images, Signatures + Selection Frames */}
+          {allRenderAnnotations.map((ann) => {
+            const isSelected = ann.id === selectedAnnotationId;
+            const isEditing = ann.id === editingId;
+            const placeToolbarBelow = ann.y * zoom < 44;
+
+            const boxStyle: React.CSSProperties = {
+              left: ann.x * zoom,
+              top: ann.y * zoom,
+              width: ann.width * zoom,
+              height: ann.height * zoom,
+            };
+
+            if (ann.type === 'text') {
+              const hasBg = ann.backgroundColor && ann.backgroundColor !== 'transparent';
+              const scriptMode = ann.script || 'normal';
+              const displayFontSize =
+                (scriptMode === 'normal' ? ann.fontSize : Math.max(6, ann.fontSize * 0.68)) * zoom;
+              const scriptPaddingTop =
+                scriptMode === 'sub' ? ann.fontSize * 0.36 * zoom : 0;
+              const scriptTranslateY =
+                scriptMode === 'super' ? -ann.fontSize * 0.1 * zoom : 0;
+
+              const textStyle: React.CSSProperties = {
+                color: ann.color,
+                fontSize: displayFontSize,
+                fontFamily: getFontCssFamily(ann.fontFamily),
+                fontWeight: ann.bold ? 700 : 400,
+                fontStyle: ann.italic ? 'italic' : 'normal',
+                textDecoration: ann.underline ? 'underline' : 'none',
+                textShadow: ann.shadow ? '1.6px 1.6px 3.2px rgba(15, 23, 42, 0.42)' : 'none',
+                opacity: ann.opacity,
+                paddingTop: scriptPaddingTop,
+                transform: scriptTranslateY ? `translateY(${scriptTranslateY}px)` : undefined,
+              };
+
+              return (
+                <div
+                  key={ann.id}
+                  style={{
+                    ...boxStyle,
+                    backgroundColor: hasBg ? ann.backgroundColor : 'transparent',
+                    pointerEvents: interactive ? 'auto' : 'none',
+                  }}
+                  onPointerDown={(e) => startMove(ann, e)}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    onSelectAnnotation(ann.id);
+                    setEditingId(ann.id);
+                  }}
+                  className={`absolute group ${
+                    isSelected
+                      ? 'ring-1.5 ring-blue-600 touch-none z-20'
+                      : 'hover:ring-1 hover:ring-blue-400/60 z-10'
+                  }`}
+                >
+                  {isEditing ? (
+                    <textarea
+                      autoFocus
+                      value={ann.text}
+                      onChange={(e) =>
+                        onUpdateAnnotation(ann.id, { text: e.target.value }, false)
+                      }
+                      onBlur={() => {
+                        onUpdateAnnotation(ann.id, {}, true);
+                        setEditingId(null);
+                      }}
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => {
+                        e.stopPropagation();
+                        if (e.key === 'Escape') setEditingId(null);
+                      }}
+                      className="w-full h-full resize-none bg-transparent outline-none px-0.5 leading-[1.25] overflow-hidden"
+                      style={textStyle}
+                    />
+                  ) : (
+                    <div
+                      className="w-full h-full px-0.5 leading-[1.25] whitespace-pre-wrap break-words overflow-hidden cursor-move"
+                      style={textStyle}
+                    >
+                      {ann.text || (
+                        <span className="text-slate-400 italic">Klik dua kali untuk ketik</span>
+                      )}
+                    </div>
+                  )}
+
+                  {isSelected && !isEditing && (
+                    <SelectionHandles
+                      ann={ann}
+                      showEdgeHandles={false}
+                      placeToolbarBelow={placeToolbarBelow}
+                      onResize={startResize}
+                      onDelete={() => onDeleteAnnotation(ann.id)}
+                    />
+                  )}
+                </div>
+              );
+            }
+
+            if (ann.type === 'note') {
+              return (
+                <div
+                  key={ann.id}
+                  style={{
+                    ...boxStyle,
+                    pointerEvents: interactive ? 'auto' : 'none',
+                  }}
+                  onPointerDown={(e) => startMove(ann, e)}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    onSelectAnnotation(ann.id);
+                    setEditingId(ann.id);
+                  }}
+                  className={`absolute rounded-md bg-amber-100/95 border border-amber-500 shadow-xs flex flex-col overflow-hidden ${
+                    isSelected ? 'ring-2 ring-blue-600 touch-none z-20' : 'z-10'
+                  }`}
+                >
+                  <div className="px-2 py-1 bg-amber-200/70 border-b border-amber-300 flex items-center gap-1 text-amber-900 cursor-move">
+                    <MessageSquare className="w-3 h-3 shrink-0" />
+                    <span
+                      className="font-semibold tracking-wide truncate"
+                      style={{ fontSize: Math.max(9, 8.5 * zoom) }}
+                    >
+                      Catatan
+                    </span>
+                  </div>
+                  {isEditing ? (
+                    <textarea
+                      autoFocus
+                      value={ann.text}
+                      onChange={(e) =>
+                        onUpdateAnnotation(ann.id, { text: e.target.value }, false)
+                      }
+                      onBlur={() => {
+                        onUpdateAnnotation(ann.id, {}, true);
+                        setEditingId(null);
+                      }}
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => e.stopPropagation()}
+                      className="flex-1 w-full resize-none bg-transparent outline-none p-1.5 text-slate-800 leading-snug"
+                      style={{ fontSize: Math.max(10, 9.5 * zoom) }}
+                    />
+                  ) : (
+                    <div
+                      className="flex-1 p-1.5 text-slate-800 leading-snug whitespace-pre-wrap break-words overflow-hidden cursor-move"
+                      style={{ fontSize: Math.max(10, 9.5 * zoom) }}
+                    >
+                      {ann.text}
+                    </div>
+                  )}
+
+                  {isSelected && !isEditing && (
+                    <SelectionHandles
+                      ann={ann}
+                      showEdgeHandles={false}
+                      placeToolbarBelow={placeToolbarBelow}
+                      onResize={startResize}
+                      onDelete={() => onDeleteAnnotation(ann.id)}
+                    />
+                  )}
+                </div>
+              );
+            }
+
+            if (ann.type === 'stamp') {
+              return (
+                <div
+                  key={ann.id}
+                  style={{
+                    ...boxStyle,
+                    borderColor: ann.color,
+                    color: ann.color,
+                    opacity: ann.opacity,
+                    pointerEvents: interactive ? 'auto' : 'none',
+                  }}
+                  onPointerDown={(e) => startMove(ann, e)}
+                  className={`absolute border-[2.5px] flex items-center justify-center cursor-move ${
+                    isSelected ? 'ring-2 ring-offset-1 ring-blue-600 touch-none z-20' : 'z-10'
+                  }`}
+                >
+                  <div
+                    className="w-[calc(100%-6px)] h-[calc(100%-6px)] border flex items-center justify-center font-bold tracking-widest uppercase select-none"
+                    style={{
+                      borderColor: ann.color,
+                      fontSize: Math.max(10, Math.min(28, ann.height * 0.44)) * zoom,
+                    }}
+                  >
+                    {ann.label}
+                  </div>
+                  {isSelected && (
+                    <SelectionHandles
+                      ann={ann}
+                      showEdgeHandles={false}
+                      placeToolbarBelow={placeToolbarBelow}
+                      onResize={startResize}
+                      onDelete={() => onDeleteAnnotation(ann.id)}
+                    />
+                  )}
+                </div>
+              );
+            }
+
+            if (ann.type === 'image' || ann.type === 'signature') {
+              return (
+                <div
+                  key={ann.id}
+                  style={{
+                    ...boxStyle,
+                    opacity: ann.opacity,
+                    pointerEvents: interactive ? 'auto' : 'none',
+                  }}
+                  onPointerDown={(e) => startMove(ann, e)}
+                  className={`absolute cursor-move ${
+                    isSelected
+                      ? 'ring-2 ring-blue-600 touch-none z-20'
+                      : 'hover:ring-2 hover:ring-blue-400/65 z-10'
+                  }`}
+                >
+                  <img
+                    src={ann.dataUrl}
+                    alt={ann.type === 'signature' ? 'Tanda tangan' : 'Gambar sisipan'}
+                    draggable={false}
+                    className="w-full h-full object-fill pointer-events-none select-none"
+                  />
+                  {isSelected && (
+                    <SelectionHandles
+                      ann={ann}
+                      showEdgeHandles={true}
+                      placeToolbarBelow={placeToolbarBelow}
+                      onResize={startResize}
+                      onReplace={() => onRequestReplaceImage(ann.id)}
+                      onDelete={() => onDeleteAnnotation(ann.id)}
+                    />
+                  )}
+                </div>
+              );
+            }
+
+            if (isSelected && interactive) {
+              const canResize =
+                ann.type === 'rect' ||
+                ann.type === 'ellipse' ||
+                ann.type === 'highlight' ||
+                (ann.type === 'whiteout' && !ann.nativeImageMaskFor);
+
+              return (
+                <div
+                  key={`sel_${ann.id}`}
+                  style={boxStyle}
+                  className="absolute pointer-events-none ring-1.5 ring-blue-600 ring-offset-1 z-20"
+                >
+                  {canResize ? (
+                    <SelectionHandles
+                      ann={ann}
+                      showEdgeHandles={false}
+                      placeToolbarBelow={placeToolbarBelow}
+                      onResize={startResize}
+                      onDelete={() => onDeleteAnnotation(ann.id)}
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeleteAnnotation(ann.id);
+                      }}
+                      title="Hapus anotasi (Delete)"
+                      className="pointer-events-auto absolute -top-8 right-0 p-1.5 rounded bg-slate-900 text-red-300 shadow-md hover:bg-slate-800"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              );
+            }
+
+            return null;
+          })}
+        </div>
+      </div>
+
+      <div className="mt-2 text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+        Halaman {pageNumber} · {Math.round(pageState.width)} × {Math.round(pageState.height)} pt
+      </div>
+    </div>
+  );
+};
+
+const ALL_HANDLES: Array<{
+  handle: ResizeHandle;
+  posClass: string;
+  cursor: string;
+  isEdge?: boolean;
+}> = [
+  { handle: 'nw', posClass: '-top-3 -left-3', cursor: 'cursor-nwse-resize' },
+  { handle: 'ne', posClass: '-top-3 -right-3', cursor: 'cursor-nesw-resize' },
+  { handle: 'sw', posClass: '-bottom-3 -left-3', cursor: 'cursor-nesw-resize' },
+  { handle: 'se', posClass: '-bottom-3 -right-3', cursor: 'cursor-nwse-resize' },
+  { handle: 'n', posClass: '-top-3 left-1/2 -translate-x-1/2', cursor: 'cursor-ns-resize', isEdge: true },
+  { handle: 's', posClass: '-bottom-3 left-1/2 -translate-x-1/2', cursor: 'cursor-ns-resize', isEdge: true },
+  { handle: 'w', posClass: 'top-1/2 -left-3 -translate-y-1/2', cursor: 'cursor-ew-resize', isEdge: true },
+  { handle: 'e', posClass: 'top-1/2 -right-3 -translate-y-1/2', cursor: 'cursor-ew-resize', isEdge: true },
+];
+
+const NativeResizeHandles: React.FC<{
+  onStartResize: (handle: ResizeHandle, e: React.PointerEvent) => void;
+}> = ({ onStartResize }) => (
+  <>
+    {ALL_HANDLES.map((h) => (
+      <div
+        key={h.handle}
+        onPointerDown={(e) => onStartResize(h.handle, e)}
+        className={`pointer-events-auto touch-none absolute w-6 h-6 flex items-center justify-center ${h.posClass} ${h.cursor}`}
+      >
+        <span
+          className={`block bg-white border-2 border-blue-600 shadow-sm ${
+            h.isEdge ? 'w-3 h-3 rounded-full' : 'w-3.5 h-3.5 rounded-[3px]'
+          }`}
+        />
+      </div>
+    ))}
+  </>
+);
+
+const SelectionHandles: React.FC<{
+  ann: Annotation;
+  showEdgeHandles: boolean;
+  placeToolbarBelow: boolean;
+  onResize: (ann: Annotation, handle: ResizeHandle, e: React.PointerEvent) => void;
+  onReplace?: () => void;
+  onDelete: () => void;
+}> = ({ ann, showEdgeHandles, placeToolbarBelow, onResize, onReplace, onDelete }) => {
+  const handles = showEdgeHandles ? ALL_HANDLES : ALL_HANDLES.filter((h) => !h.isEdge);
+
+  return (
+    <>
+      {handles.map((h) => (
+        <div
+          key={h.handle}
+          onPointerDown={(e) => onResize(ann, h.handle, e)}
+          className={`pointer-events-auto touch-none absolute w-6 h-6 flex items-center justify-center ${h.posClass} ${h.cursor}`}
+        >
+          <span
+            className={`block bg-white border-2 border-blue-600 shadow-sm ${
+              h.isEdge ? 'w-3 h-3 rounded-full' : 'w-3.5 h-3.5 rounded-[3px]'
+            }`}
+          />
+        </div>
+      ))}
+
+      <div
+        onPointerDown={(e) => e.stopPropagation()}
+        className={`pointer-events-auto absolute left-1/2 -translate-x-1/2 flex items-center gap-1 bg-slate-900 text-white px-2 py-1 rounded-lg shadow-xl whitespace-nowrap z-30 ${
+          placeToolbarBelow ? '-bottom-11' : '-top-11'
+        }`}
+      >
+        {onReplace && (
+          <>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onReplace();
+              }}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded hover:bg-white/15 transition-colors"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Ganti
+            </button>
+            <div className="w-px h-4 bg-slate-700" aria-hidden="true" />
+          </>
+        )}
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onDelete();
+          }}
+          title="Hapus (Delete)"
+          className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold text-red-300 rounded hover:bg-red-500/25 transition-colors"
+        >
+          <Trash2 className="w-3.5 h-3.5" />
+          Hapus
+        </button>
+      </div>
+    </>
+  );
+};

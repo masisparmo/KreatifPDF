@@ -1,0 +1,6 @@
+{
+  "name": "LokaPDF",
+  "description": "Editor PDF lokal berbasis browser untuk anotasi, sunting teks asli, tanda tangan, atur halaman, dan kompresi dokumen langsung di perangkat Anda.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
