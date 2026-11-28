@@ -100,6 +100,7 @@ export interface LineAnnotation extends AnnotationBase {
   type: 'line' | 'arrow';
   start: Point;
   end: Point;
+  arrowHeadSize?: number; // Arrow head wing length in PDF points
 }
 
 export interface NoteAnnotation extends AnnotationBase {
@@ -173,6 +174,7 @@ export interface ToolStyleDefaults {
   fillColor: string;
   highlightColor: string;
   strokeWidth: number;
+  arrowHeadSize: number;
   opacity: number;
   fontSize: number;
   fontFamily: FontFamilyKey;

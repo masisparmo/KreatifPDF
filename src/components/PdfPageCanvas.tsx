@@ -4,6 +4,7 @@ import type {
   Annotation,
   FreehandAnnotation,
   ImageAnnotation,
+  LineAnnotation,
   NativeImageItem,
   PageState,
   Point,
@@ -89,6 +90,13 @@ type DragMode =
       handle: ResizeHandle;
       startPointer: Point;
       initialAnn: Annotation;
+      moved: boolean;
+    }
+  | {
+      kind: 'lineEndpoint';
+      id: string;
+      endpoint: 'start' | 'end';
+      initialAnn: LineAnnotation;
       moved: boolean;
     };
 
@@ -704,6 +712,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         height: 2,
         start: pt,
         end: pt,
+        arrowHeadSize: activeTool === 'arrow' ? styleDefaults.arrowHeadSize : undefined,
         color: styleDefaults.color,
         opacity: styleDefaults.opacity,
         strokeWidth: styleDefaults.strokeWidth,
@@ -882,6 +891,49 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       }
 
       onUpdateAnnotation(init.id, patch, false);
+      return;
+    }
+
+    if (dragState.kind === 'lineEndpoint') {
+      const init = dragState.initialAnn;
+      const anchor = dragState.endpoint === 'start' ? init.end : init.start;
+      let targetPt = pt;
+
+      // Optional Shift-snap to crisp 15-degree increments
+      if (e.shiftKey) {
+        const dx = pt.x - anchor.x;
+        const dy = pt.y - anchor.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist > 2) {
+          const snappedAngle = Math.round(Math.atan2(dy, dx) / (Math.PI / 12)) * (Math.PI / 12);
+          targetPt = {
+            x: Math.max(0, Math.min(pageState.width, anchor.x + Math.cos(snappedAngle) * dist)),
+            y: Math.max(0, Math.min(pageState.height, anchor.y + Math.sin(snappedAngle) * dist)),
+          };
+        }
+      }
+
+      if (!dragState.moved) {
+        setDragState({ ...dragState, moved: true });
+      }
+
+      const nextStart = dragState.endpoint === 'start' ? targetPt : init.start;
+      const nextEnd = dragState.endpoint === 'end' ? targetPt : init.end;
+      const minX = Math.min(nextStart.x, nextEnd.x);
+      const minY = Math.min(nextStart.y, nextEnd.y);
+
+      onUpdateAnnotation(
+        init.id,
+        {
+          start: nextStart,
+          end: nextEnd,
+          x: minX,
+          y: minY,
+          width: Math.max(4, Math.abs(nextEnd.x - nextStart.x)),
+          height: Math.max(4, Math.abs(nextEnd.y - nextStart.y)),
+        },
+        false
+      );
     }
   };
 
@@ -945,7 +997,12 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         }
       }
       setDraftAnn(null);
-    } else if ((dragState.kind === 'move' || dragState.kind === 'resize') && dragState.moved) {
+    } else if (
+      (dragState.kind === 'move' ||
+        dragState.kind === 'resize' ||
+        dragState.kind === 'lineEndpoint') &&
+      dragState.moved
+    ) {
       const current = annotations.find((a) => a.id === dragState.id);
       if (current) {
         onUpdateAnnotation(current.id, {}, true);
@@ -993,6 +1050,28 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       id: ann.id,
       handle,
       startPointer: toPagePoint(e.clientX, e.clientY),
+      initialAnn: ann,
+      moved: false,
+    });
+  };
+
+  const startLineEndpointDrag = (
+    ann: LineAnnotation,
+    endpoint: 'start' | 'end',
+    e: React.PointerEvent
+  ) => {
+    e.stopPropagation();
+    try {
+      overlayRef.current?.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore capture errors
+    }
+    onSelectAnnotation(ann.id);
+    setSelectedNativeImageId(null);
+    setDragState({
+      kind: 'lineEndpoint',
+      id: ann.id,
+      endpoint,
       initialAnn: ann,
       moved: false,
     });
@@ -1164,7 +1243,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                 const ex = ann.end.x * zoom;
                 const ey = ann.end.y * zoom;
                 const angle = Math.atan2(ey - sy, ex - sx);
-                const headLen = Math.max(10, ann.strokeWidth * 4) * zoom;
+                const headLen =
+                  Math.max(6, ann.arrowHeadSize ?? Math.max(10, ann.strokeWidth * 4)) * zoom;
                 const w1x = ex - headLen * Math.cos(angle - Math.PI / 6);
                 const w1y = ey - headLen * Math.sin(angle - Math.PI / 6);
                 const w2x = ex - headLen * Math.cos(angle + Math.PI / 6);
@@ -1182,8 +1262,20 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                       x2={ex}
                       y2={ey}
                       stroke="transparent"
-                      strokeWidth={Math.max(14, ann.strokeWidth * zoom * 3)}
+                      strokeWidth={Math.max(20, ann.strokeWidth * zoom * 3)}
                     />
+                    {isSelected && (
+                      <line
+                        x1={sx}
+                        y1={sy}
+                        x2={ex}
+                        y2={ey}
+                        stroke="#2563EB"
+                        strokeOpacity={0.35}
+                        strokeWidth={Math.max(6, ann.strokeWidth * zoom + 5)}
+                        strokeLinecap="round"
+                      />
+                    )}
                     <line
                       x1={sx}
                       y1={sy}
@@ -1606,6 +1698,80 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                     />
                   )}
                 </div>
+              );
+            }
+
+            if (
+              isSelected &&
+              (ann.type === 'line' || ann.type === 'arrow') &&
+              (interactive || activeTool === 'line' || activeTool === 'arrow')
+            ) {
+              const sx = ann.start.x * zoom;
+              const sy = ann.start.y * zoom;
+              const ex = ann.end.x * zoom;
+              const ey = ann.end.y * zoom;
+              const midX = (sx + ex) / 2;
+              const topY = Math.min(sy, ey);
+              const bottomY = Math.max(sy, ey);
+              const delBelow = topY < 42;
+
+              return (
+                <React.Fragment key={`sel_line_${ann.id}`}>
+                  {/* Draggable Start Endpoint Handle */}
+                  <div
+                    onPointerDown={(e) => startLineEndpointDrag(ann, 'start', e)}
+                    title="Seret titik pangkal untuk memperpanjang, memperpendek, atau mengubah arah"
+                    style={{ left: sx, top: sy }}
+                    className="pointer-events-auto touch-none absolute -translate-x-1/2 -translate-y-1/2 w-8 h-8 flex items-center justify-center cursor-grab active:cursor-grabbing z-30"
+                  >
+                    <span className="w-4 h-4 rounded-full bg-white border-2 border-blue-600 shadow-md flex items-center justify-center">
+                      <span className="w-1.5 h-1.5 rounded-full bg-blue-600" />
+                    </span>
+                  </div>
+
+                  {/* Draggable End / Arrowhead Endpoint Handle */}
+                  <div
+                    onPointerDown={(e) => startLineEndpointDrag(ann, 'end', e)}
+                    title={
+                      ann.type === 'arrow'
+                        ? 'Seret ujung panah untuk memperpanjang, memperpendek, atau mengubah arah'
+                        : 'Seret titik ujung untuk memperpanjang, memperpendek, atau mengubah arah'
+                    }
+                    style={{ left: ex, top: ey }}
+                    className="pointer-events-auto touch-none absolute -translate-x-1/2 -translate-y-1/2 w-8 h-8 flex items-center justify-center cursor-grab active:cursor-grabbing z-30"
+                  >
+                    <span
+                      className={`w-4 h-4 rounded-full shadow-md flex items-center justify-center ${
+                        ann.type === 'arrow'
+                          ? 'bg-blue-600 border-2 border-white ring-2 ring-blue-600'
+                          : 'bg-white border-2 border-blue-600'
+                      }`}
+                    >
+                      {ann.type !== 'arrow' && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-blue-600" />
+                      )}
+                    </span>
+                  </div>
+
+                  {/* Floating Delete Button near line midpoint */}
+                  <button
+                    type="button"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onDeleteAnnotation(ann.id);
+                    }}
+                    title="Hapus (Delete)"
+                    style={{
+                      left: midX,
+                      top: delBelow ? bottomY + 14 : topY - 38,
+                    }}
+                    className="pointer-events-auto absolute -translate-x-1/2 inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-900 text-red-300 text-xs font-semibold shadow-lg hover:bg-slate-800 whitespace-nowrap z-30"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Hapus</span>
+                  </button>
+                </React.Fragment>
               );
             }
 

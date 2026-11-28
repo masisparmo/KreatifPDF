@@ -1656,7 +1656,7 @@ export async function exportAnnotatedPdf(
 
         if (ann.type === 'arrow') {
           const angle = Math.atan2(ey - sy, ex - sx);
-          const headLen = Math.max(10, ann.strokeWidth * 4);
+          const headLen = Math.max(6, ann.arrowHeadSize ?? Math.max(10, ann.strokeWidth * 4));
           const wing1 = {
             x: ex - headLen * Math.cos(angle - Math.PI / 6),
             y: ey - headLen * Math.sin(angle - Math.PI / 6),

@@ -134,12 +134,16 @@ export const PropertiesSidebar: React.FC<PropertiesSidebarProps> = ({
     selectedAnnotation?.type === 'ellipse' ||
     (!selectedAnnotation && (activeTool === 'rect' || activeTool === 'ellipse'));
 
-  const isStrokeTarget =
-    isFreehandTarget ||
+  const isArrowTarget =
+    selectedAnnotation?.type === 'arrow' || (!selectedAnnotation && activeTool === 'arrow');
+
+  const isLineOrArrowTarget =
+    isArrowTarget ||
     selectedAnnotation?.type === 'line' ||
-    selectedAnnotation?.type === 'arrow' ||
-    isShapeTarget ||
-    (!selectedAnnotation && (activeTool === 'line' || activeTool === 'arrow'));
+    (!selectedAnnotation && activeTool === 'line');
+
+  const isStrokeTarget =
+    isFreehandTarget || isLineOrArrowTarget || isShapeTarget;
 
   const isStampTarget =
     selectedAnnotation?.type === 'stamp' || (!selectedAnnotation && activeTool === 'stamp');
@@ -154,6 +158,10 @@ export const PropertiesSidebar: React.FC<PropertiesSidebarProps> = ({
   const currentStrokeWidth = selectedAnnotation
     ? selectedAnnotation.strokeWidth
     : styleDefaults.strokeWidth;
+  const currentArrowHeadSize =
+    selectedAnnotation?.type === 'arrow'
+      ? (selectedAnnotation.arrowHeadSize ?? Math.max(10, Math.round(selectedAnnotation.strokeWidth * 4)))
+      : styleDefaults.arrowHeadSize;
 
   const currentBrush: PenBrushType =
     selectedAnnotation?.type === 'freehand'
@@ -299,7 +307,11 @@ export const PropertiesSidebar: React.FC<PropertiesSidebarProps> = ({
             <div>
               <div className="flex items-center justify-between mb-2">
                 <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  {isTextTarget ? 'Warna Teks' : 'Warna Tinta / Garis'}
+                  {isTextTarget
+                    ? 'Warna Teks'
+                    : isLineOrArrowTarget
+                      ? 'Warna Garis / Panah'
+                      : 'Warna Tinta / Garis'}
                 </label>
                 <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 uppercase">
                   {currentColor}
@@ -651,7 +663,7 @@ export const PropertiesSidebar: React.FC<PropertiesSidebarProps> = ({
           <div>
             <div className="flex items-center justify-between mb-1.5">
               <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                Ukuran Ujung / Ketebalan
+                {isLineOrArrowTarget ? 'Ukuran Garis' : 'Ukuran Ujung / Ketebalan'}
               </label>
               <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
                 {currentStrokeWidth} pt
@@ -660,7 +672,7 @@ export const PropertiesSidebar: React.FC<PropertiesSidebarProps> = ({
             <input
               type="range"
               min={1}
-              max={16}
+              max={24}
               step={0.5}
               value={currentStrokeWidth}
               onChange={(e) => {
@@ -669,6 +681,36 @@ export const PropertiesSidebar: React.FC<PropertiesSidebarProps> = ({
                   onUpdateAnnotation(selectedAnnotation.id, { strokeWidth: val }, true);
                 } else {
                   onStyleDefaultsChange({ strokeWidth: val });
+                }
+              }}
+              className="w-full accent-blue-700"
+            />
+          </div>
+        )}
+
+        {/* Arrow Head Size */}
+        {isArrowTarget && (
+          <div>
+            <div className="flex items-center justify-between mb-1.5">
+              <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                Ukuran Kepala Panah
+              </label>
+              <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                {Math.round(currentArrowHeadSize)} pt
+              </span>
+            </div>
+            <input
+              type="range"
+              min={6}
+              max={40}
+              step={1}
+              value={currentArrowHeadSize}
+              onChange={(e) => {
+                const val = parseFloat(e.target.value);
+                if (selectedAnnotation?.type === 'arrow') {
+                  onUpdateAnnotation(selectedAnnotation.id, { arrowHeadSize: val }, true);
+                } else {
+                  onStyleDefaultsChange({ arrowHeadSize: val });
                 }
               }}
               className="w-full accent-blue-700"

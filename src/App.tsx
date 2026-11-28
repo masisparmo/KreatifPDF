@@ -63,6 +63,7 @@ const DEFAULT_STYLE: ToolStyleDefaults = {
   fillColor: 'transparent',
   highlightColor: '#FDE047',
   strokeWidth: 2.5,
+  arrowHeadSize: 14,
   opacity: 1,
   fontSize: 13,
   fontFamily: 'plus-jakarta',
