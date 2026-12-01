@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { X, Eraser, Check, Upload, Trash2 } from 'lucide-react';
 import type { SavedSignature } from '../types/pdf';
 import { createId } from '../utils/pdfEngine';
@@ -14,11 +14,69 @@ interface SignatureModalProps {
 
 type SigMode = 'draw' | 'type' | 'upload';
 
+interface SignatureStroke {
+  color: string;
+  width: number;
+  points: Array<{ x: number; y: number }>;
+}
+
+const CANVAS_W = 900;
+const CANVAS_H = 320;
+const STROKE_WIDTH = 5.2;
+
 const INK_COLORS = [
   { label: 'Hitam Pekat', value: '#0F172A' },
   { label: 'Biru Tinta', value: '#1D4ED8' },
   { label: 'Merah', value: '#B91C1C' },
 ];
+
+function buildSigPenCursor(color: string): string {
+  const safeColor = /^#[0-9a-fA-F]{3,8}$/.test(color) ? color : '#0F172A';
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none">
+    <path d="M17.5 3.5a2.12 2.12 0 0 1 3 3L8.2 18.8l-5.2 1.7 1.7-5.2L17.5 3.5Z" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="3.2" stroke-linejoin="round"/>
+    <path d="M17.5 3.5a2.12 2.12 0 0 1 3 3L8.2 18.8l-5.2 1.7 1.7-5.2L17.5 3.5Z" fill="#F8FAFC" stroke="#0F172A" stroke-width="1.6" stroke-linejoin="round"/>
+    <path d="M15 6l3 3" stroke="#0F172A" stroke-width="1.5" stroke-linecap="round"/>
+    <path d="M4.7 15.3l3.5 3.5-5.2 1.7 1.7-5.2Z" fill="${safeColor}"/>
+  </svg>`;
+  return `url("data:image/svg+xml,${encodeURIComponent(svg)}") 2 22, crosshair`;
+}
+
+function drawStrokesOnContext(
+  ctx: CanvasRenderingContext2D,
+  strokes: SignatureStroke[],
+  offsetX = 0,
+  offsetY = 0
+) {
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  for (const stroke of strokes) {
+    if (stroke.points.length === 0) continue;
+    ctx.strokeStyle = stroke.color;
+    ctx.fillStyle = stroke.color;
+    ctx.lineWidth = stroke.width;
+
+    if (stroke.points.length === 1) {
+      const p = stroke.points[0];
+      ctx.beginPath();
+      ctx.arc(p.x - offsetX, p.y - offsetY, stroke.width / 2, 0, Math.PI * 2);
+      ctx.fill();
+      continue;
+    }
+
+    ctx.beginPath();
+    ctx.moveTo(stroke.points[0].x - offsetX, stroke.points[0].y - offsetY);
+    for (let i = 1; i < stroke.points.length - 1; i++) {
+      const curr = stroke.points[i];
+      const next = stroke.points[i + 1];
+      const midX = (curr.x + next.x) / 2 - offsetX;
+      const midY = (curr.y + next.y) / 2 - offsetY;
+      ctx.quadraticCurveTo(curr.x - offsetX, curr.y - offsetY, midX, midY);
+    }
+    const last = stroke.points[stroke.points.length - 1];
+    ctx.lineTo(last.x - offsetX, last.y - offsetY);
+    ctx.stroke();
+  }
+}
 
 export const SignatureModal: React.FC<SignatureModalProps> = ({
   isOpen,
@@ -31,7 +89,7 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({
   const [mode, setMode] = useState<SigMode>('draw');
   const [inkColor, setInkColor] = useState('#0F172A');
   const [typedName, setTypedName] = useState('');
-  const [hasDrawing, setHasDrawing] = useState(false);
+  const [strokeCount, setStrokeCount] = useState(0);
   const [saveForReuse, setSaveForReuse] = useState(true);
   const [uploadedPreview, setUploadedPreview] = useState<{
     dataUrl: string;
@@ -39,8 +97,42 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({
   } | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const strokesRef = useRef<SignatureStroke[]>([]);
+  const activeStrokeRef = useRef<SignatureStroke | null>(null);
   const isDrawingRef = useRef(false);
-  const lastPointRef = useRef<{ x: number; y: number } | null>(null);
+
+  const penCursor = useMemo(() => buildSigPenCursor(inkColor), [inkColor]);
+  const hasDrawing = strokeCount > 0;
+
+  const redrawDisplayCanvas = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    drawStrokesOnContext(ctx, strokesRef.current, 0, 0);
+  }, []);
+
+  // Reset transient drawing state cleanly each time the modal opens
+  useEffect(() => {
+    if (!isOpen) return;
+    strokesRef.current = [];
+    activeStrokeRef.current = null;
+    isDrawingRef.current = false;
+    setStrokeCount(0);
+    setUploadedPreview(null);
+    requestAnimationFrame(() => {
+      redrawDisplayCanvas();
+    });
+  }, [isOpen, redrawDisplayCanvas]);
+
+  // Redraw recorded strokes whenever switching back to the draw tab
+  useEffect(() => {
+    if (!isOpen || mode !== 'draw') return;
+    requestAnimationFrame(() => {
+      redrawDisplayCanvas();
+    });
+  }, [isOpen, mode, redrawDisplayCanvas]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -52,119 +144,166 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({
   }, [isOpen, onClose]);
 
   const clearCanvas = () => {
+    strokesRef.current = [];
+    activeStrokeRef.current = null;
+    isDrawingRef.current = false;
+    setStrokeCount(0);
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    setHasDrawing(false);
   };
 
   const getCanvasPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current!;
     const rect = canvas.getBoundingClientRect();
-    const scaleX = canvas.width / rect.width;
-    const scaleY = canvas.height / rect.height;
+    const scaleX = canvas.width / Math.max(1, rect.width);
+    const scaleY = canvas.height / Math.max(1, rect.height);
     return {
-      x: (e.clientX - rect.left) * scaleX,
-      y: (e.clientY - rect.top) * scaleY,
+      x: Math.max(0, Math.min(canvas.width, (e.clientX - rect.left) * scaleX)),
+      y: Math.max(0, Math.min(canvas.height, (e.clientY - rect.top) * scaleY)),
     };
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    e.currentTarget.setPointerCapture(e.pointerId);
-    isDrawingRef.current = true;
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore capture errors
+    }
     const pt = getCanvasPoint(e);
-    lastPointRef.current = pt;
+    const nextStroke: SignatureStroke = {
+      color: inkColor,
+      width: STROKE_WIDTH,
+      points: [pt],
+    };
+    strokesRef.current = [...strokesRef.current, nextStroke];
+    activeStrokeRef.current = nextStroke;
+    isDrawingRef.current = true;
+    setStrokeCount(strokesRef.current.length);
+
     const ctx = canvasRef.current?.getContext('2d');
     if (ctx) {
       ctx.beginPath();
-      ctx.arc(pt.x, pt.y, 2.2, 0, Math.PI * 2);
+      ctx.arc(pt.x, pt.y, STROKE_WIDTH / 2, 0, Math.PI * 2);
       ctx.fillStyle = inkColor;
       ctx.fill();
-      setHasDrawing(true);
     }
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!isDrawingRef.current || !lastPointRef.current) return;
+    if (!isDrawingRef.current || !activeStrokeRef.current) return;
+    e.preventDefault();
     const pt = getCanvasPoint(e);
+    const pts = activeStrokeRef.current.points;
+    const prev = pts[pts.length - 1];
+    if (prev && Math.hypot(pt.x - prev.x, pt.y - prev.y) < 1.5) return;
+
+    pts.push(pt);
     const ctx = canvasRef.current?.getContext('2d');
-    if (ctx) {
+    if (ctx && prev) {
       ctx.beginPath();
-      ctx.moveTo(lastPointRef.current.x, lastPointRef.current.y);
+      ctx.moveTo(prev.x, prev.y);
       ctx.lineTo(pt.x, pt.y);
-      ctx.strokeStyle = inkColor;
-      ctx.lineWidth = 4.2;
+      ctx.strokeStyle = activeStrokeRef.current.color;
+      ctx.lineWidth = activeStrokeRef.current.width;
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
       ctx.stroke();
-      setHasDrawing(true);
     }
-    lastPointRef.current = pt;
   };
 
   const handlePointerUp = () => {
+    if (!isDrawingRef.current) return;
     isDrawingRef.current = false;
-    lastPointRef.current = null;
+    activeStrokeRef.current = null;
+    redrawDisplayCanvas();
   };
 
-  const trimCanvasToDataUrl = (source: HTMLCanvasElement): { dataUrl: string; aspectRatio: number } => {
-    const ctx = source.getContext('2d');
-    if (!ctx) return { dataUrl: source.toDataURL('image/png'), aspectRatio: 2.5 };
-    const { width, height } = source;
-    const pixels = ctx.getImageData(0, 0, width, height).data;
+  /**
+   * Builds a crisp, tightly-cropped transparent PNG directly from vector strokes.
+   * Never depends on getImageData() pixel readback, guaranteeing non-blank output across all browsers.
+   */
+  const buildDrawnSignature = (): { dataUrl: string; aspectRatio: number } | null => {
+    const strokes = strokesRef.current.filter((s) => s.points.length > 0);
+    if (strokes.length === 0) return null;
 
-    let minX = width;
-    let minY = height;
-    let maxX = 0;
-    let maxY = 0;
-    let found = false;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
 
-    for (let y = 0; y < height; y++) {
-      for (let x = 0; x < width; x++) {
-        if (pixels[(y * width + x) * 4 + 3] > 10) {
-          if (x < minX) minX = x;
-          if (x > maxX) maxX = x;
-          if (y < minY) minY = y;
-          if (y > maxY) maxY = y;
-          found = true;
-        }
+    for (const s of strokes) {
+      const r = s.width / 2;
+      for (const p of s.points) {
+        if (p.x - r < minX) minX = p.x - r;
+        if (p.x + r > maxX) maxX = p.x + r;
+        if (p.y - r < minY) minY = p.y - r;
+        if (p.y + r > maxY) maxY = p.y + r;
       }
     }
 
-    if (!found) {
-      return { dataUrl: source.toDataURL('image/png'), aspectRatio: 2.5 };
-    }
+    if (!Number.isFinite(minX) || !Number.isFinite(minY)) return null;
 
-    const pad = 16;
-    const sx = Math.max(0, minX - pad);
-    const sy = Math.max(0, minY - pad);
-    const sw = Math.min(width - sx, maxX - minX + pad * 2);
-    const sh = Math.min(height - sy, maxY - minY + pad * 2);
+    const pad = 18;
+    const cropX = minX - pad;
+    const cropY = minY - pad;
+    const cropW = Math.max(40, Math.ceil(maxX - minX + pad * 2));
+    const cropH = Math.max(32, Math.ceil(maxY - minY + pad * 2));
 
-    const trimmed = document.createElement('canvas');
-    trimmed.width = Math.max(1, sw);
-    trimmed.height = Math.max(1, sh);
-    const tCtx = trimmed.getContext('2d')!;
-    tCtx.drawImage(source, sx, sy, sw, sh, 0, 0, sw, sh);
+    const out = document.createElement('canvas');
+    out.width = cropW;
+    out.height = cropH;
+    const ctx = out.getContext('2d');
+    if (!ctx) return null;
+
+    ctx.clearRect(0, 0, cropW, cropH);
+    drawStrokesOnContext(ctx, strokes, cropX, cropY);
 
     return {
-      dataUrl: trimmed.toDataURL('image/png'),
-      aspectRatio: Math.max(0.5, sw / Math.max(1, sh)),
+      dataUrl: out.toDataURL('image/png'),
+      aspectRatio: Math.max(0.4, Math.min(6, cropW / Math.max(1, cropH))),
     };
   };
 
-  const buildTypedSignature = (): { dataUrl: string; aspectRatio: number } => {
-    const c = document.createElement('canvas');
-    c.width = 900;
-    c.height = 280;
-    const ctx = c.getContext('2d')!;
-    ctx.font = '700 120px "Caveat", cursive';
+  const buildTypedSignature = (): { dataUrl: string; aspectRatio: number } | null => {
+    const text = typedName.trim();
+    if (!text) return null;
+
+    const measureCanvas = document.createElement('canvas');
+    const mCtx = measureCanvas.getContext('2d');
+    if (!mCtx) return null;
+
+    const fontSpec = '700 112px "Caveat", "Brush Script MT", "Segoe Script", cursive';
+    mCtx.font = fontSpec;
+    const metrics = mCtx.measureText(text);
+    const padX = 28;
+    const padY = 24;
+    const textW = Math.max(80, Math.ceil(metrics.width));
+    const ascent = Math.ceil(metrics.actualBoundingBoxAscent || 84);
+    const descent = Math.ceil(metrics.actualBoundingBoxDescent || 32);
+    const outW = textW + padX * 2;
+    const outH = Math.max(64, ascent + descent + padY * 2);
+
+    const out = document.createElement('canvas');
+    out.width = outW;
+    out.height = outH;
+    const ctx = out.getContext('2d');
+    if (!ctx) return null;
+
+    ctx.clearRect(0, 0, outW, outH);
+    ctx.font = fontSpec;
     ctx.fillStyle = inkColor;
-    ctx.textBaseline = 'middle';
-    ctx.fillText(typedName.trim(), 32, 145);
-    return trimCanvasToDataUrl(c);
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillText(text, padX, padY + ascent);
+
+    return {
+      dataUrl: out.toDataURL('image/png'),
+      aspectRatio: Math.max(0.5, Math.min(8, outW / Math.max(1, outH))),
+    };
   };
 
   const handleUploadImage = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -190,8 +329,8 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({
     let label = 'Tanda Tangan';
 
     if (mode === 'draw') {
-      if (!hasDrawing || !canvasRef.current) return;
-      result = trimCanvasToDataUrl(canvasRef.current);
+      if (!hasDrawing) return;
+      result = buildDrawnSignature();
       label = 'Goresan Tangan';
     } else if (mode === 'type') {
       if (!typedName.trim()) return;
@@ -203,7 +342,7 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({
       label = 'Gambar Unggahan';
     }
 
-    if (!result) return;
+    if (!result || !result.dataUrl.startsWith('data:image/')) return;
     if (saveForReuse) {
       onSaveSignature({
         id: createId('sig'),
@@ -225,13 +364,17 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-[2px] flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="sig-modal-title"
+      onClick={onClose}
     >
-      <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xl w-full max-w-xl overflow-hidden">
-        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800">
+      <div
+        className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xl w-full max-w-xl max-h-[92vh] flex flex-col overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="shrink-0 flex items-center justify-between px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800">
           <h2 id="sig-modal-title" className="text-base font-bold text-slate-900 dark:text-slate-100">
             Buat atau Pilih Tanda Tangan
           </h2>
@@ -245,7 +388,7 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({
           </button>
         </div>
 
-        <div className="p-6 space-y-5">
+        <div className="flex-1 min-h-0 overflow-y-auto studio-scroll p-5 sm:p-6 space-y-5">
           <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
             {(
               [
@@ -308,13 +451,14 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({
             <div className="relative rounded-lg border border-slate-300 dark:border-slate-700 bg-white overflow-hidden">
               <canvas
                 ref={canvasRef}
-                width={900}
-                height={320}
+                width={CANVAS_W}
+                height={CANVAS_H}
                 onPointerDown={handlePointerDown}
                 onPointerMove={handlePointerMove}
                 onPointerUp={handlePointerUp}
                 onPointerCancel={handlePointerUp}
-                className="w-full h-44 touch-none cursor-crosshair block"
+                style={{ cursor: penCursor }}
+                className="w-full h-44 touch-none block"
               />
               {!hasDrawing && (
                 <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-sm text-slate-400">
@@ -384,7 +528,7 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({
               <p className="text-xs font-semibold text-slate-700 dark:text-slate-300 mb-2.5">
                 Tanda Tangan Tersimpan di Perangkat
               </p>
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 max-h-32 overflow-y-auto studio-scroll">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 max-h-36 overflow-y-auto studio-scroll">
                 {savedSignatures.map((sig) => (
                   <div
                     key={sig.id}
@@ -407,9 +551,13 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => onDeleteSignature(sig.id)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeleteSignature(sig.id);
+                      }}
                       aria-label="Hapus tanda tangan tersimpan"
-                      className="absolute top-1 right-1 p-1 rounded bg-white/90 text-slate-400 hover:text-red-600 opacity-0 group-hover:opacity-100 transition-opacity"
+                      title="Hapus tanda tangan tersimpan"
+                      className="absolute top-1 right-1 p-1 rounded bg-white/90 text-slate-400 hover:text-red-600 opacity-75 hover:opacity-100 transition-opacity"
                     >
                       <Trash2 className="w-3 h-3" />
                     </button>
@@ -420,7 +568,7 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({
           )}
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 bg-slate-50 dark:bg-slate-900/70 border-t border-slate-200 dark:border-slate-800">
+        <div className="shrink-0 flex flex-wrap items-center justify-between gap-3 px-5 sm:px-6 py-4 bg-slate-50 dark:bg-slate-900/70 border-t border-slate-200 dark:border-slate-800">
           <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400 select-none cursor-pointer">
             <input
               type="checkbox"

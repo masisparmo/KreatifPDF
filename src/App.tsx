@@ -641,7 +641,7 @@ export default function App() {
     [handleAddMultipleAnnotations, showToast]
   );
 
-  // Insert signature or new image onto active page
+  // Insert signature or new image onto active page (centered in currently visible viewport area)
   const placeImageAnnotation = useCallback(
     (kind: 'signature' | 'image', dataUrl: string, aspectRatio: number) => {
       const targetPage = pages.find((p) => p.id === activePageId) || pages[0];
@@ -649,12 +649,38 @@ export default function App() {
 
       const defaultW = kind === 'signature' ? 160 : 180;
       const defaultH = Math.max(24, defaultW / Math.max(0.2, aspectRatio));
+
+      let placeX = Math.max(24, (targetPage.width - defaultW) / 2);
+      let placeY = Math.max(24, Math.min(targetPage.height - defaultH - 40, targetPage.height * 0.42));
+
+      const desk = deskRef.current;
+      const pageEl = document.getElementById(`pdf-page-${targetPage.id}`);
+      if (desk && pageEl) {
+        const deskRect = desk.getBoundingClientRect();
+        const pageRect = pageEl.getBoundingClientRect();
+        const z = zoomRef.current || 1;
+        const visibleCenterX = (deskRect.left + deskRect.width / 2 - pageRect.left) / z;
+        const visibleCenterY = (deskRect.top + deskRect.height / 2 - pageRect.top) / z;
+        if (visibleCenterY >= 0 && visibleCenterY <= targetPage.height) {
+          placeY = Math.max(
+            20,
+            Math.min(targetPage.height - defaultH - 20, visibleCenterY - defaultH / 2)
+          );
+        }
+        if (visibleCenterX >= 0 && visibleCenterX <= targetPage.width) {
+          placeX = Math.max(
+            20,
+            Math.min(targetPage.width - defaultW - 20, visibleCenterX - defaultW / 2)
+          );
+        }
+      }
+
       const ann: Annotation = {
         id: createId(kind === 'signature' ? 'sig' : 'img'),
         pageId: targetPage.id,
         type: kind,
-        x: Math.max(24, (targetPage.width - defaultW) / 2),
-        y: Math.max(24, Math.min(targetPage.height - defaultH - 40, targetPage.height * 0.42)),
+        x: placeX,
+        y: placeY,
         width: defaultW,
         height: defaultH,
         dataUrl,

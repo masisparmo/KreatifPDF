@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { MessageSquare, Trash2, RefreshCw } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { MessageSquare, Trash2, RefreshCw, Pencil } from 'lucide-react';
 import type {
   Annotation,
   FreehandAnnotation,
@@ -83,7 +83,15 @@ type DragMode =
       startPointer: Point;
       pointerId: number;
     }
-  | { kind: 'move'; id: string; startPointer: Point; initialAnn: Annotation; moved: boolean }
+  | {
+      kind: 'move';
+      id: string;
+      startPointer: Point;
+      initialAnn: Annotation;
+      moved: boolean;
+      pointerId: number;
+      wasAlreadySelected: boolean;
+    }
   | {
       kind: 'resize';
       id: string;
@@ -99,6 +107,30 @@ type DragMode =
       initialAnn: LineAnnotation;
       moved: boolean;
     };
+
+function buildPenCursorUrl(color: string): string {
+  const safeColor = /^#[0-9a-fA-F]{3,8}$/.test(color) ? color : '#1D4ED8';
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none">
+    <path d="M17.5 3.5a2.12 2.12 0 0 1 3 3L8.2 18.8l-5.2 1.7 1.7-5.2L17.5 3.5Z" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="3.2" stroke-linejoin="round"/>
+    <path d="M17.5 3.5a2.12 2.12 0 0 1 3 3L8.2 18.8l-5.2 1.7 1.7-5.2L17.5 3.5Z" fill="#F8FAFC" stroke="#0F172A" stroke-width="1.6" stroke-linejoin="round"/>
+    <path d="M15 6l3 3" stroke="#0F172A" stroke-width="1.5" stroke-linecap="round"/>
+    <path d="M4.7 15.3l3.5 3.5-5.2 1.7 1.7-5.2Z" fill="${safeColor}"/>
+  </svg>`;
+  return `url("data:image/svg+xml,${encodeURIComponent(svg)}") 2 22, crosshair`;
+}
+
+function buildHighlighterCursorUrl(color: string): string {
+  const safeColor = /^#[0-9a-fA-F]{3,8}$/.test(color) ? color : '#FDE047';
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none">
+    <path d="M15.8 3.2a1.8 1.8 0 0 1 2.55 0l2.45 2.45a1.8 1.8 0 0 1 0 2.55L10.4 18.6 5.4 13.6 15.8 3.2Z" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="3" stroke-linejoin="round"/>
+    <path d="M5.4 13.6l5 5-4.3 2.4-3.1-.5 2.4-6.9Z" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="3" stroke-linejoin="round"/>
+    <path d="M15.8 3.2a1.8 1.8 0 0 1 2.55 0l2.45 2.45a1.8 1.8 0 0 1 0 2.55L10.4 18.6 5.4 13.6 15.8 3.2Z" fill="#1E293B" stroke="#0F172A" stroke-width="1.4" stroke-linejoin="round"/>
+    <path d="M12.6 6.4l5 5" stroke="${safeColor}" stroke-width="2.2"/>
+    <path d="M5.4 13.6l5 5-4.3 2.4-3.1-.5 2.4-6.9Z" fill="${safeColor}" stroke="#0F172A" stroke-width="1.4" stroke-linejoin="round"/>
+    <path d="M2.5 21.5h7" stroke="${safeColor}" stroke-width="2.4" stroke-linecap="round"/>
+  </svg>`;
+  return `url("data:image/svg+xml,${encodeURIComponent(svg)}") 3 21, crosshair`;
+}
 
 /**
  * Renders a single FreehandAnnotation using our 6-brush engine onto a localized HiDPI canvas.
@@ -210,8 +242,16 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   >(new Map());
 
   const [editingId, setEditingId] = useState<string | null>(null);
+  const editingTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const editingStartedAtRef = useRef<number>(0);
+  const prevSelectedIdRef = useRef<string | null>(selectedAnnotationId);
   const [dragState, setDragState] = useState<DragMode>({ kind: 'none' });
   const [draftAnn, setDraftAnn] = useState<Annotation | null>(null);
+
+  const enterEditMode = useCallback((id: string) => {
+    editingStartedAtRef.current = performance.now();
+    setEditingId(id);
+  }, []);
 
   // Render PDF page canvas
   useEffect(() => {
@@ -344,11 +384,38 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     return () => observer.disconnect();
   }, [pageState.id, onPageVisible]);
 
+  // Only exit edit mode if selectedAnnotationId genuinely changed away from editingId
+  // (never race against parent state on the very first tick right after creating a text/note box)
   useEffect(() => {
-    if (editingId && selectedAnnotationId !== editingId) {
+    const prev = prevSelectedIdRef.current;
+    prevSelectedIdRef.current = selectedAnnotationId;
+    if (
+      editingId &&
+      selectedAnnotationId !== editingId &&
+      (prev === editingId || selectedAnnotationId !== null)
+    ) {
       setEditingId(null);
     }
   }, [selectedAnnotationId, editingId]);
+
+  // Reliably focus the inline textarea whenever entering edit mode (mouse & touch)
+  useEffect(() => {
+    if (!editingId) return;
+    const focusTextarea = () => {
+      const el = editingTextareaRef.current;
+      if (!el) return;
+      el.focus({ preventScroll: true });
+      const len = el.value.length;
+      try {
+        el.setSelectionRange(len, len);
+      } catch {
+        // Ignore selection errors
+      }
+    };
+    focusTextarea();
+    const raf = requestAnimationFrame(focusTextarea);
+    return () => cancelAnimationFrame(raf);
+  }, [editingId]);
 
   const maskedNativeIds = useMemo(() => {
     const set = new Set<string>();
@@ -446,6 +513,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         startPointer: startPt,
         initialAnn: imgAnn,
         moved: false,
+        pointerId,
+        wasAlreadySelected: false,
       });
     } else if (handle) {
       setDragState({
@@ -527,7 +596,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     };
     onAddAnnotation(newAnn);
     onSelectAnnotation(newAnn.id);
-    setEditingId(newAnn.id);
+    enterEditMode(newAnn.id);
   };
 
   const handleOverlayPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -561,6 +630,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     }
 
     if (activeTool === 'text') {
+      e.preventDefault();
+      e.stopPropagation();
       const ann: TextAnnotation = {
         id: createId('txt'),
         pageId: pageState.id,
@@ -569,7 +640,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         y: Math.min(pt.y, Math.max(0, pageState.height - 34)),
         width: 210,
         height: Math.max(32, styleDefaults.fontSize * 1.8),
-        text: 'Teks baru',
+        text: '',
         fontSize: styleDefaults.fontSize,
         fontFamily: styleDefaults.fontFamily,
         bold: styleDefaults.bold,
@@ -584,21 +655,23 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       };
       onAddAnnotation(ann);
       onSelectAnnotation(ann.id);
-      setEditingId(ann.id);
+      enterEditMode(ann.id);
       onSwitchToSelect();
       return;
     }
 
     if (activeTool === 'note') {
+      e.preventDefault();
+      e.stopPropagation();
       const ann: Annotation = {
         id: createId('note'),
         pageId: pageState.id,
         type: 'note',
         x: Math.min(pt.x, Math.max(0, pageState.width - 170)),
         y: Math.min(pt.y, Math.max(0, pageState.height - 84)),
-        width: 175,
-        height: 82,
-        text: 'Tulis catatan revisi di sini...',
+        width: 185,
+        height: 92,
+        text: '',
         color: '#D97706',
         fillColor: '#FEF3C7',
         opacity: 1,
@@ -606,7 +679,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       };
       onAddAnnotation(ann);
       onSelectAnnotation(ann.id);
-      setEditingId(ann.id);
+      enterEditMode(ann.id);
       onSwitchToSelect();
       return;
     }
@@ -807,7 +880,13 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     if (dragState.kind === 'move') {
       const dx = pt.x - dragState.startPointer.x;
       const dy = pt.y - dragState.startPointer.y;
-      if (!dragState.moved && Math.hypot(dx, dy) > 1) {
+      if (!dragState.moved) {
+        if (Math.hypot(dx, dy) <= 3) return;
+        try {
+          overlayRef.current?.setPointerCapture(dragState.pointerId);
+        } catch {
+          // Ignore capture errors
+        }
         setDragState({ ...dragState, moved: true });
       }
       const init = dragState.initialAnn;
@@ -998,6 +1077,13 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       }
       setDraftAnn(null);
     } else if (
+      dragState.kind === 'move' &&
+      !dragState.moved &&
+      dragState.wasAlreadySelected &&
+      (dragState.initialAnn.type === 'text' || dragState.initialAnn.type === 'note')
+    ) {
+      enterEditMode(dragState.id);
+    } else if (
       (dragState.kind === 'move' ||
         dragState.kind === 'resize' ||
         dragState.kind === 'lineEndpoint') &&
@@ -1016,17 +1102,13 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     if (editingId === ann.id) return;
     e.stopPropagation();
 
-    if (e.pointerType === 'touch' && selectedAnnotationId !== ann.id) {
+    const wasAlreadySelected = selectedAnnotationId === ann.id;
+    if (e.pointerType === 'touch' && !wasAlreadySelected) {
       onSelectAnnotation(ann.id);
       setSelectedNativeImageId(null);
       return;
     }
 
-    try {
-      overlayRef.current?.setPointerCapture(e.pointerId);
-    } catch {
-      // Ignore capture errors
-    }
     onSelectAnnotation(ann.id);
     setSelectedNativeImageId(null);
     setDragState({
@@ -1035,6 +1117,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       startPointer: toPagePoint(e.clientX, e.clientY),
       initialAnn: ann,
       moved: false,
+      pointerId: e.pointerId,
+      wasAlreadySelected,
     });
   };
 
@@ -1081,6 +1165,15 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   const isDrawingMode =
     DRAWING_TOOLS.has(activeTool) || activeTool === 'editImage' || dragState.kind !== 'none';
 
+  const penCursor = useMemo(
+    () => buildPenCursorUrl(styleDefaults.color),
+    [styleDefaults.color]
+  );
+  const highlighterCursor = useMemo(
+    () => buildHighlighterCursorUrl(styleDefaults.highlightColor),
+    [styleDefaults.highlightColor]
+  );
+
   const cursorClass =
     activeTool === 'select'
       ? 'cursor-default'
@@ -1088,7 +1181,16 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         ? 'cursor-crosshair'
         : activeTool === 'editText' || activeTool === 'text'
           ? 'cursor-text'
-          : 'cursor-crosshair';
+          : activeTool === 'freehand' || activeTool === 'highlight'
+            ? ''
+            : 'cursor-crosshair';
+
+  const customCursorStyle: React.CSSProperties | undefined =
+    activeTool === 'freehand'
+      ? { cursor: penCursor }
+      : activeTool === 'highlight'
+        ? { cursor: highlighterCursor }
+        : undefined;
 
   const cssW = Math.round(pageState.width * zoom);
   const cssH = Math.round(pageState.height * zoom);
@@ -1139,6 +1241,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
           onPointerMove={handleOverlayPointerMove}
           onPointerUp={handleOverlayPointerUp}
           onPointerCancel={handleOverlayPointerUp}
+          style={customCursorStyle}
           className={`absolute inset-0 ${
             isDrawingMode ? 'touch-none' : 'touch-pan-x touch-pan-y'
           } ${cursorClass}`}
@@ -1511,7 +1614,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                   onDoubleClick={(e) => {
                     e.stopPropagation();
                     onSelectAnnotation(ann.id);
-                    setEditingId(ann.id);
+                    enterEditMode(ann.id);
                   }}
                   className={`absolute group ${
                     isSelected
@@ -1521,21 +1624,28 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                 >
                   {isEditing ? (
                     <textarea
+                      ref={editingTextareaRef}
                       autoFocus
                       value={ann.text}
+                      placeholder="Ketik teks di sini..."
                       onChange={(e) =>
                         onUpdateAnnotation(ann.id, { text: e.target.value }, false)
                       }
-                      onBlur={() => {
+                      onBlur={(e) => {
+                        if (performance.now() - editingStartedAtRef.current < 180) {
+                          e.currentTarget.focus({ preventScroll: true });
+                          return;
+                        }
                         onUpdateAnnotation(ann.id, {}, true);
                         setEditingId(null);
                       }}
                       onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => e.stopPropagation()}
                       onKeyDown={(e) => {
                         e.stopPropagation();
                         if (e.key === 'Escape') setEditingId(null);
                       }}
-                      className={`w-full h-full resize-none bg-transparent outline-none overflow-hidden ${textSpacingClass}`}
+                      className={`w-full h-full resize-none bg-transparent outline-none overflow-y-auto select-text cursor-text placeholder:text-slate-400/80 ${textSpacingClass}`}
                       style={textStyle}
                     />
                   ) : (
@@ -1544,7 +1654,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                       style={textStyle}
                     >
                       {ann.text || (
-                        <span className="text-slate-400 italic">Klik dua kali untuk ketik</span>
+                        <span className="text-slate-400 italic">Klik untuk ketik teks...</span>
                       )}
                     </div>
                   )}
@@ -1555,6 +1665,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                       showEdgeHandles={false}
                       placeToolbarBelow={placeToolbarBelow}
                       onResize={startResize}
+                      onEdit={() => enterEditMode(ann.id)}
                       onDelete={() => onDeleteAnnotation(ann.id)}
                     />
                   )}
@@ -1574,13 +1685,13 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                   onDoubleClick={(e) => {
                     e.stopPropagation();
                     onSelectAnnotation(ann.id);
-                    setEditingId(ann.id);
+                    enterEditMode(ann.id);
                   }}
-                  className={`absolute rounded-md bg-amber-100/95 border border-amber-500 shadow-xs flex flex-col overflow-hidden ${
+                  className={`absolute rounded-md bg-amber-100/95 border border-amber-500 shadow-xs flex flex-col ${
                     isSelected ? 'ring-2 ring-blue-600 touch-none z-20' : 'z-10'
                   }`}
                 >
-                  <div className="px-2 py-1 bg-amber-200/70 border-b border-amber-300 flex items-center gap-1 text-amber-900 cursor-move">
+                  <div className="px-2 py-1 rounded-t-[5px] bg-amber-200/75 border-b border-amber-300 flex items-center gap-1 text-amber-900 cursor-move shrink-0">
                     <MessageSquare className="w-3 h-3 shrink-0" />
                     <span
                       className="font-semibold tracking-wide truncate"
@@ -1589,30 +1700,54 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                       Catatan
                     </span>
                   </div>
-                  {isEditing ? (
-                    <textarea
-                      autoFocus
-                      value={ann.text}
-                      onChange={(e) =>
-                        onUpdateAnnotation(ann.id, { text: e.target.value }, false)
-                      }
-                      onBlur={() => {
-                        onUpdateAnnotation(ann.id, {}, true);
-                        setEditingId(null);
-                      }}
-                      onPointerDown={(e) => e.stopPropagation()}
-                      onKeyDown={(e) => e.stopPropagation()}
-                      className="flex-1 w-full resize-none bg-transparent outline-none p-1.5 text-slate-800 leading-snug"
-                      style={{ fontSize: Math.max(10, 9.5 * zoom) }}
-                    />
-                  ) : (
-                    <div
-                      className="flex-1 p-1.5 text-slate-800 leading-snug whitespace-pre-wrap break-words overflow-hidden cursor-move"
-                      style={{ fontSize: Math.max(10, 9.5 * zoom) }}
-                    >
-                      {ann.text}
-                    </div>
-                  )}
+                  <div className="flex-1 min-h-0 flex flex-col rounded-b-[5px] overflow-hidden">
+                    {isEditing ? (
+                      <textarea
+                        ref={editingTextareaRef}
+                        autoFocus
+                        value={ann.text}
+                        placeholder="Tulis catatan revisi di sini..."
+                        onChange={(e) =>
+                          onUpdateAnnotation(ann.id, { text: e.target.value }, false)
+                        }
+                        onBlur={(e) => {
+                          if (performance.now() - editingStartedAtRef.current < 180) {
+                            e.currentTarget.focus({ preventScroll: true });
+                            return;
+                          }
+                          onUpdateAnnotation(ann.id, {}, true);
+                          setEditingId(null);
+                        }}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => e.stopPropagation()}
+                        onKeyDown={(e) => {
+                          e.stopPropagation();
+                          if (e.key === 'Escape') setEditingId(null);
+                        }}
+                        className="flex-1 w-full h-full resize-none bg-transparent outline-none p-1.5 text-slate-800 leading-snug select-text cursor-text placeholder:text-amber-800/50"
+                        style={{ fontSize: Math.max(10, 9.5 * zoom) }}
+                      />
+                    ) : (
+                      <div
+                        onPointerDown={(e) => {
+                          if (!interactive) return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          onSelectAnnotation(ann.id);
+                          setSelectedNativeImageId(null);
+                          enterEditMode(ann.id);
+                        }}
+                        className="flex-1 p-1.5 text-slate-800 leading-snug whitespace-pre-wrap break-words overflow-hidden cursor-text"
+                        style={{ fontSize: Math.max(10, 9.5 * zoom) }}
+                      >
+                        {ann.text || (
+                          <span className="text-amber-800/60 italic">
+                            Tulis catatan revisi di sini...
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
 
                   {isSelected && !isEditing && (
                     <SelectionHandles
@@ -1620,6 +1755,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                       showEdgeHandles={false}
                       placeToolbarBelow={placeToolbarBelow}
                       onResize={startResize}
+                      onEdit={() => enterEditMode(ann.id)}
                       onDelete={() => onDeleteAnnotation(ann.id)}
                     />
                   )}
@@ -1867,9 +2003,10 @@ const SelectionHandles: React.FC<{
   showEdgeHandles: boolean;
   placeToolbarBelow: boolean;
   onResize: (ann: Annotation, handle: ResizeHandle, e: React.PointerEvent) => void;
+  onEdit?: () => void;
   onReplace?: () => void;
   onDelete: () => void;
-}> = ({ ann, showEdgeHandles, placeToolbarBelow, onResize, onReplace, onDelete }) => {
+}> = ({ ann, showEdgeHandles, placeToolbarBelow, onResize, onEdit, onReplace, onDelete }) => {
   const handles = showEdgeHandles ? ALL_HANDLES : ALL_HANDLES.filter((h) => !h.isEdge);
 
   return (
@@ -1894,6 +2031,26 @@ const SelectionHandles: React.FC<{
           placeToolbarBelow ? '-bottom-11' : '-top-11'
         }`}
       >
+        {onEdit && (
+          <>
+            <button
+              type="button"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+              }}
+              onClick={(e) => {
+                e.stopPropagation();
+                onEdit();
+              }}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded hover:bg-white/15 transition-colors"
+            >
+              <Pencil className="w-3.5 h-3.5" />
+              Edit
+            </button>
+            <div className="w-px h-4 bg-slate-700" aria-hidden="true" />
+          </>
+        )}
         {onReplace && (
           <>
             <button
