@@ -109,12 +109,23 @@ export const CompressionStudio: React.FC<CompressionStudioProps> = ({
     setError(null);
     setProgress({ current: 0, total: pages.length });
     try {
-      const preparedBytes = await exportAnnotatedPdf(originalBytes, pages, annotations, {
-        stripMetadata: settings.stripMetadata,
-      });
-      const compressed = await compressPdfBytes(preparedBytes, settings, (cur, tot) => {
-        setProgress({ current: cur, total: tot });
-      });
+      const hasPageChanges = pages.some(
+        (p, idx) => p.sourcePageIndex !== idx || p.extraRotation !== 0
+      );
+      const sourceForCompression =
+        annotations.length > 0 || hasPageChanges
+          ? await exportAnnotatedPdf(originalBytes, pages, annotations, {
+              stripMetadata: settings.stripMetadata,
+            })
+          : originalBytes;
+      const compressed = await compressPdfBytes(
+        sourceForCompression,
+        settings,
+        (cur, tot) => {
+          setProgress({ current: cur, total: tot });
+        },
+        originalBytes.byteLength
+      );
       setResult(compressed);
     } catch (err) {
       setError(

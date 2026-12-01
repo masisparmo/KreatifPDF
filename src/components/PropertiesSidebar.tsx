@@ -19,6 +19,7 @@ import type {
   FontFamilyKey,
   PenBrushType,
   StampPreset,
+  TextEditGranularity,
   TextScriptMode,
   ToolStyleDefaults,
   ToolType,
@@ -65,6 +66,17 @@ const STAMP_PRESETS: StampPreset[] = [
   'LUNAS',
   'SALINAN',
   'REVISI',
+];
+
+const TEXT_EDIT_GRANULARITY_OPTIONS: Array<{
+  id: TextEditGranularity;
+  label: string;
+  hint: string;
+}> = [
+  { id: 'word', label: 'Per Kata', hint: 'Pilih satu kata' },
+  { id: 'line', label: 'Per Baris', hint: 'Satu baris teks' },
+  { id: 'sentence', label: 'Per Kalimat', hint: 'Satu kalimat utuh' },
+  { id: 'paragraph', label: 'Per Paragraf', hint: 'Satu blok paragraf' },
 ];
 
 function brushLabel(brush?: PenBrushType): string {
@@ -236,6 +248,37 @@ export const PropertiesSidebar: React.FC<PropertiesSidebarProps> = ({
       </div>
 
       <div className="flex-1 overflow-y-auto studio-scroll p-4 space-y-5">
+        {/* Native PDF Text Selection Granularity (Word / Line / Sentence / Paragraph) */}
+        {activeTool === 'editText' && (
+          <div>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-2">
+              Mode Pilih Teks Asli
+            </label>
+            <div className="grid grid-cols-2 gap-1.5">
+              {TEXT_EDIT_GRANULARITY_OPTIONS.map((opt) => {
+                const active = styleDefaults.editTextGranularity === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => onStyleDefaultsChange({ editTextGranularity: opt.id })}
+                    className={`text-left px-2.5 py-2 rounded-lg border transition-colors ${
+                      active
+                        ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/60 text-blue-800 dark:text-blue-200'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <span className="block text-xs font-semibold leading-tight">{opt.label}</span>
+                    <span className="block text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 leading-tight">
+                      {opt.hint}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {/* 6 Realistic Pen Brushes Picker */}
         {isFreehandTarget && (
           <div>

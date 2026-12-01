@@ -268,13 +268,18 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     };
   }, [pdfDoc, pageState.sourcePageIndex, pageState.extraRotation, pageState.width, pageState.height, zoom]);
 
-  // Extract native PDF text spans when Edit Text tool is active
+  // Extract native PDF text spans grouped by Word, Line, Sentence, or Paragraph when Edit Text tool is active
   useEffect(() => {
     if (activeTool !== 'editText' || pageState.sourcePageIndex === null || !pdfDoc) {
       return;
     }
     let cancelled = false;
-    extractPageTextSpans(pdfDoc, pageState.sourcePageIndex, pageState.extraRotation)
+    extractPageTextSpans(
+      pdfDoc,
+      pageState.sourcePageIndex,
+      pageState.extraRotation,
+      styleDefaults.editTextGranularity
+    )
       .then((spans) => {
         if (!cancelled) setTextSpans(spans);
       })
@@ -284,7 +289,13 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [activeTool, pdfDoc, pageState.sourcePageIndex, pageState.extraRotation]);
+  }, [
+    activeTool,
+    pdfDoc,
+    pageState.sourcePageIndex,
+    pageState.extraRotation,
+    styleDefaults.editTextGranularity,
+  ]);
 
   // Extract native embedded PDF images automatically
   useEffect(() => {
@@ -574,7 +585,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       x: Math.max(0, span.x),
       y: Math.max(0, span.y),
       width: Math.max(span.width + Math.max(12, span.fontSize * 0.55), 48),
-      height: Math.max(span.height, span.fontSize * 1.1),
+      height: Math.max(span.height + (span.lineHeight ? 4 : 0), span.fontSize * 1.1),
       text: span.str,
       fontSize: span.fontSize,
       fontFamily: span.fontFamily,
@@ -583,6 +594,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       nativeFontLabel: span.nativeFontLabel,
       nativeFontBold: loadedNativeFont ? detectedBold : undefined,
       nativeFontItalic: loadedNativeFont ? span.italic : undefined,
+      lineHeight: span.lineHeight,
       bold: detectedBold,
       italic: span.italic,
       underline: false,
@@ -1550,8 +1562,9 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
               <button
                 key={span.id}
                 type="button"
+                onPointerDown={(e) => e.stopPropagation()}
                 onClick={(e) => handleNativeSpanClick(span, e)}
-                title={`Klik untuk mengedit teks: "${span.str}"`}
+                title={`Klik untuk mengedit teks: "${span.str.replace(/\n/g, ' ')}"`}
                 className="absolute text-left border border-dashed border-blue-500/45 bg-blue-500/6 hover:bg-blue-500/18 hover:border-blue-600 rounded-[2px] transition-colors cursor-text z-10"
                 style={{
                   left: span.x * zoom,
@@ -1592,6 +1605,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                 fontWeight: ann.bold ? 700 : 400,
                 fontStyle: ann.italic ? 'italic' : 'normal',
                 fontSynthesis: ann.nativeFontName ? 'none' : undefined,
+                lineHeight: ann.lineHeight ? String(ann.lineHeight) : undefined,
                 textDecoration: ann.underline ? 'underline' : 'none',
                 textShadow: ann.shadow ? '1.6px 1.6px 3.2px rgba(15, 23, 42, 0.42)' : 'none',
                 opacity: ann.opacity,
@@ -1599,7 +1613,9 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                 transform: scriptTranslateY ? `translateY(${scriptTranslateY}px)` : undefined,
               };
               const textSpacingClass = ann.isNativeReplacement
-                ? 'px-0 leading-[1.12]'
+                ? ann.lineHeight
+                  ? 'px-0'
+                  : 'px-0 leading-[1.12]'
                 : 'px-0.5 leading-[1.25]';
 
               return (

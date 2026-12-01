@@ -33,6 +33,8 @@ export type FontFamilyKey =
 
 export type TextScriptMode = 'normal' | 'super' | 'sub';
 
+export type TextEditGranularity = 'word' | 'line' | 'sentence' | 'paragraph';
+
 export type PenBrushType =
   | 'ballpoint'
   | 'pencil'
@@ -79,6 +81,7 @@ export interface TextAnnotation extends AnnotationBase {
   nativeFontLabel?: string; // Display label of original PDF font (e.g. "Poppins Bold")
   nativeFontBold?: boolean; // Whether embedded native face already has bold strokes
   nativeFontItalic?: boolean; // Whether embedded native face already has italic slant
+  lineHeight?: number; // Measured line-height multiplier for multi-line native replacements
 }
 
 export interface HighlightAnnotation extends AnnotationBase {
@@ -146,6 +149,7 @@ export interface TextSpanItem {
   nativeFontName?: string;
   nativeFontCssFallback?: string;
   nativeFontLabel?: string;
+  lineHeight?: number;
 }
 
 export interface NativeImageItem {
@@ -186,6 +190,7 @@ export interface ToolStyleDefaults {
   textBackground: boolean;
   penBrush: PenBrushType;
   stampLabel: StampPreset;
+  editTextGranularity: TextEditGranularity;
 }
 
 export type CompressionPreset = 'high' | 'balanced' | 'maximum' | 'lossless' | 'custom';

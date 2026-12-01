@@ -511,7 +511,8 @@ export function renderStyledTextToPng(
   const effectiveFontSizePt =
     scriptMode === 'normal' ? ann.fontSize : Math.max(6, ann.fontSize * 0.68);
   const fontPx = effectiveFontSizePt * renderScale;
-  const lineHeightPx = ann.fontSize * (isNative ? 1.12 : 1.25) * renderScale;
+  const lineHeightRatio = ann.lineHeight ?? (isNative ? 1.12 : 1.25);
+  const lineHeightPx = ann.fontSize * lineHeightRatio * renderScale;
 
   const usingEmbeddedNativeFace = Boolean(ann.nativeFontName);
   const fontWeight =

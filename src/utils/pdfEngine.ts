@@ -16,6 +16,7 @@ import type {
   NativeImageItem,
   PageState,
   SearchMatch,
+  TextEditGranularity,
   TextSpanItem,
 } from '../types/pdf';
 import {
@@ -848,15 +849,159 @@ function isUnicodeSafeEmbeddedFont(fontObj: PdfJsFontLike | null, sampleStr: str
   return true;
 }
 
-/**
- * Extracts clickable native text items from a specific PDF page in top-left logical coordinates (pt),
- * including detected original font family, bold/italic weight, and tight ascent/descent metrics.
- */
-export async function extractPageTextSpans(
+interface RawGlyphSpan {
+  str: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  baselineY: number;
+  fontSize: number;
+  fontFamily: FontFamilyKey;
+  bold: boolean;
+  italic: boolean;
+  weightKnown: boolean;
+  nativeFontName?: string;
+  nativeFontCssFallback?: string;
+  nativeFontLabel?: string;
+  hasLeadingSpace: boolean;
+  hasTrailingSpace: boolean;
+}
+
+interface WordChunk {
+  str: string;
+  x: number;
+  y: number;
+  right: number;
+  bottom: number;
+  baselineY: number;
+  fontSize: number;
+  fontFamily: FontFamilyKey;
+  bold: boolean;
+  italic: boolean;
+  weightKnown: boolean;
+  nativeFontName?: string;
+  nativeFontCssFallback?: string;
+  nativeFontLabel?: string;
+  charCount: number;
+}
+
+interface LineRun {
+  str: string;
+  words: WordChunk[];
+  x: number;
+  y: number;
+  right: number;
+  bottom: number;
+  baselineY: number;
+  fontSize: number;
+  fontFamily: FontFamilyKey;
+  bold: boolean;
+  italic: boolean;
+  weightKnown: boolean;
+  nativeFontName?: string;
+  nativeFontCssFallback?: string;
+  nativeFontLabel?: string;
+}
+
+const ABBREV_WORDS = new Set([
+  'no.',
+  'dr.',
+  'drs.',
+  'dra.',
+  'ir.',
+  'prof.',
+  'mr.',
+  'mrs.',
+  'ms.',
+  'st.',
+  'rp.',
+  'h.',
+  'hj.',
+  's.t.',
+  's.pd.',
+  's.kom.',
+  's.e.',
+  's.h.',
+  'm.t.',
+  'm.pd.',
+  'm.sc.',
+  'ph.d.',
+  'dll.',
+  'dsb.',
+  'dkk.',
+  'hal.',
+  'hlm.',
+  'tgl.',
+  'a.n.',
+  'u.p.',
+  'etc.',
+  'e.g.',
+  'i.e.',
+  'vs.',
+]);
+
+function isSentenceEndingWord(rawWord: string): boolean {
+  const cleaned = rawWord.trim().replace(/["')\]»”’]+$/, '');
+  if (!cleaned) return false;
+  if (!/[.!?]$/.test(cleaned)) return false;
+  const lower = cleaned.toLowerCase();
+  if (ABBREV_WORDS.has(lower)) return false;
+  // Single number or letter list markers like "1.", "2.", "a."
+  if (/^(\d+|[a-zA-Z])\.$/.test(cleaned)) return false;
+  // Multi-dot acronyms like "S.T." or "A.S."
+  if (/^([A-Za-z]\.){2,}$/.test(cleaned)) return false;
+  return true;
+}
+
+function pickDominantStyle<
+  T extends {
+    fontSize: number;
+    fontFamily: FontFamilyKey;
+    bold: boolean;
+    italic: boolean;
+    weightKnown: boolean;
+    nativeFontName?: string;
+    nativeFontCssFallback?: string;
+    nativeFontLabel?: string;
+  }
+>(items: T[], weights: number[]): T {
+  let bestIdx = 0;
+  let bestScore = -1;
+  const buckets = new Map<string, { score: number; idx: number }>();
+
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const w = Math.max(1, weights[i] || 1);
+    const key = `${it.fontFamily}|${it.bold ? 1 : 0}|${it.italic ? 1 : 0}|${it.nativeFontName || ''}|${Math.round(it.fontSize * 2)}`;
+    const prev = buckets.get(key);
+    const nextScore = (prev ? prev.score : 0) + w;
+    const refIdx = prev ? prev.idx : i;
+    buckets.set(key, { score: nextScore, idx: refIdx });
+    if (nextScore > bestScore) {
+      bestScore = nextScore;
+      bestIdx = refIdx;
+    }
+  }
+  return items[bestIdx];
+}
+
+const pageRawGlyphCache = new WeakMap<PdfJsDocument, Map<string, RawGlyphSpan[]>>();
+
+async function getCachedRawGlyphs(
   pdfDoc: PdfJsDocument,
   sourcePageIndex: number,
   extraRotation: 0 | 90 | 180 | 270
-): Promise<TextSpanItem[]> {
+): Promise<RawGlyphSpan[]> {
+  let docMap = pageRawGlyphCache.get(pdfDoc);
+  if (!docMap) {
+    docMap = new Map();
+    pageRawGlyphCache.set(pdfDoc, docMap);
+  }
+  const cacheKey = `${sourcePageIndex}_${extraRotation}`;
+  const cached = docMap.get(cacheKey);
+  if (cached) return cached;
+
   const page = await pdfDoc.getPage(sourcePageIndex + 1);
   const totalRotation = (page.rotate + extraRotation) % 360;
   const viewport = page.getViewport({ scale: 1, rotation: totalRotation });
@@ -874,15 +1019,13 @@ export async function extractPageTextSpans(
     { fontFamily?: string; ascent?: number; descent?: number; vertical?: boolean }
   >;
 
-  const items: TextSpanItem[] = [];
-  let idx = 0;
+  const glyphs: RawGlyphSpan[] = [];
 
   for (const raw of textContent.items) {
     if (!('str' in raw)) continue;
-    const str = raw.str;
-    if (!str || !str.trim()) continue;
+    const rawStr = raw.str;
+    if (!rawStr || !rawStr.trim()) continue;
 
-    // Combine viewport transform with text item transform
     const tx = pdfjsLib.Util.transform(viewport.transform, raw.transform);
     const fontHeight = Math.hypot(tx[2], tx[3]) || Math.hypot(tx[0], tx[1]) || 12;
     const skewRatio = fontHeight > 0 ? Math.abs(tx[2]) / fontHeight : 0;
@@ -900,7 +1043,7 @@ export async function extractPageTextSpans(
     const x = tx[4];
     const baselineY = tx[5];
     const y = baselineY - fontHeight * ascentRatio;
-    const width = Math.max(raw.width * viewport.scale, fontHeight * 0.6);
+    const totalWidth = Math.max(raw.width * viewport.scale, fontHeight * 0.22);
     const height = Math.max(fontHeight * (ascentRatio + descentRatio), 9);
 
     let fontObj: PdfJsFontLike | null = null;
@@ -924,32 +1067,382 @@ export async function extractPageTextSpans(
         typeof fontObj?.bold === 'boolean' ||
         typeof fontObj?.black === 'boolean'
     );
-
     const fontFamily = matchClosestFontKey(
       fontObj?.name || '',
       styleInfo?.fontFamily,
       fontObj?.fallbackName
     );
-    const safeNativeFont = isUnicodeSafeEmbeddedFont(fontObj, str)
+    const safeNativeFont = isUnicodeSafeEmbeddedFont(fontObj, rawStr)
       ? fontObj?.loadedName
       : undefined;
+    const clampedFontSize = Math.max(7, Math.min(72, Math.round(fontHeight * 10) / 10));
 
-    items.push({
-      id: `txt_${sourcePageIndex}_${idx++}`,
-      str,
-      x,
-      y,
-      width,
-      height,
-      fontSize: Math.max(7, Math.min(72, Math.round(fontHeight * 10) / 10)),
-      fontFamily,
-      bold,
-      italic,
-      weightKnown,
-      nativeFontName: safeNativeFont,
-      nativeFontCssFallback: parsedName.baseFamily || undefined,
-      nativeFontLabel: parsedName.displayLabel || undefined,
+    // If a single PDF text item contains multiple words separated by spaces, split proportionally
+    // so "Per Kata" mode can select individual words cleanly even on whole-line PDFs.
+    const totalChars = Math.max(1, rawStr.length);
+    const tokenRegex = /\S+/g;
+    let match: RegExpExecArray | null;
+    while ((match = tokenRegex.exec(rawStr)) !== null) {
+      const token = match[0];
+      const startIdx = match.index;
+      const endIdx = startIdx + token.length;
+      const subX = x + (startIdx / totalChars) * totalWidth;
+      const subW = Math.max((token.length / totalChars) * totalWidth, fontHeight * 0.2);
+
+      glyphs.push({
+        str: token,
+        x: subX,
+        y,
+        width: subW,
+        height,
+        baselineY,
+        fontSize: clampedFontSize,
+        fontFamily,
+        bold,
+        italic,
+        weightKnown,
+        nativeFontName: safeNativeFont,
+        nativeFontCssFallback: parsedName.baseFamily || undefined,
+        nativeFontLabel: parsedName.displayLabel || undefined,
+        hasLeadingSpace: startIdx > 0,
+        hasTrailingSpace: endIdx < rawStr.length,
+      });
+    }
+  }
+
+  docMap.set(cacheKey, glyphs);
+  return glyphs;
+}
+
+function buildLineRunsFromGlyphs(glyphs: RawGlyphSpan[]): LineRun[] {
+  if (glyphs.length === 0) return [];
+
+  // 1. Cluster glyphs onto visual lines by baselineY
+  const rawLines: Array<{ avgBaselineY: number; avgFontSize: number; items: RawGlyphSpan[] }> = [];
+  for (const g of glyphs) {
+    let placed = false;
+    for (let i = rawLines.length - 1; i >= Math.max(0, rawLines.length - 12); i--) {
+      const line = rawLines[i];
+      const tol = Math.max(3.5, Math.min(line.avgFontSize, g.fontSize) * 0.42);
+      if (Math.abs(line.avgBaselineY - g.baselineY) <= tol) {
+        const n = line.items.length;
+        line.avgBaselineY = (line.avgBaselineY * n + g.baselineY) / (n + 1);
+        line.avgFontSize = (line.avgFontSize * n + g.fontSize) / (n + 1);
+        line.items.push(g);
+        placed = true;
+        break;
+      }
+    }
+    if (!placed) {
+      rawLines.push({ avgBaselineY: g.baselineY, avgFontSize: g.fontSize, items: [g] });
+    }
+  }
+
+  const lineRuns: LineRun[] = [];
+
+  for (const rawLine of rawLines) {
+    const sorted = [...rawLine.items].sort((a, b) => a.x - b.x);
+    if (sorted.length === 0) continue;
+
+    // 2. Split wide horizontal column gaps into independent LineRuns
+    const runGroups: RawGlyphSpan[][] = [[sorted[0]]];
+    for (let i = 1; i < sorted.length; i++) {
+      const prev = sorted[i - 1];
+      const curr = sorted[i];
+      const gap = curr.x - (prev.x + prev.width);
+      const colThreshold = Math.max(24, Math.min(prev.fontSize, curr.fontSize) * 2.4);
+      if (gap > colThreshold) {
+        runGroups.push([curr]);
+      } else {
+        runGroups[runGroups.length - 1].push(curr);
+      }
+    }
+
+    // 3. Within each LineRun, merge per-letter/kerning glyphs into whole WordChunks
+    for (const runGlyphs of runGroups) {
+      const wordGroups: RawGlyphSpan[][] = [[runGlyphs[0]]];
+      for (let i = 1; i < runGlyphs.length; i++) {
+        const prev = runGlyphs[i - 1];
+        const curr = runGlyphs[i];
+        const gap = curr.x - (prev.x + prev.width);
+        const spaceThreshold = Math.max(1.8, Math.min(prev.fontSize, curr.fontSize) * 0.16);
+        if (gap > spaceThreshold || prev.hasTrailingSpace || curr.hasLeadingSpace) {
+          wordGroups.push([curr]);
+        } else {
+          wordGroups[wordGroups.length - 1].push(curr);
+        }
+      }
+
+      const words: WordChunk[] = wordGroups.map((wg) => {
+        const minX = Math.min(...wg.map((g) => g.x));
+        const minY = Math.min(...wg.map((g) => g.y));
+        const maxRight = Math.max(...wg.map((g) => g.x + g.width));
+        const maxBottom = Math.max(...wg.map((g) => g.y + g.height));
+        const avgBase = wg.reduce((s, g) => s + g.baselineY, 0) / wg.length;
+        const dom = pickDominantStyle(
+          wg,
+          wg.map((g) => g.str.length)
+        );
+        const str = wg.map((g) => g.str).join('');
+        return {
+          str,
+          x: minX,
+          y: minY,
+          right: maxRight,
+          bottom: maxBottom,
+          baselineY: avgBase,
+          fontSize: dom.fontSize,
+          fontFamily: dom.fontFamily,
+          bold: dom.bold,
+          italic: dom.italic,
+          weightKnown: dom.weightKnown,
+          nativeFontName: dom.nativeFontName,
+          nativeFontCssFallback: dom.nativeFontCssFallback,
+          nativeFontLabel: dom.nativeFontLabel,
+          charCount: str.length,
+        };
+      });
+
+      const minX = Math.min(...words.map((w) => w.x));
+      const minY = Math.min(...words.map((w) => w.y));
+      const maxRight = Math.max(...words.map((w) => w.right));
+      const maxBottom = Math.max(...words.map((w) => w.bottom));
+      const avgBase = words.reduce((s, w) => s + w.baselineY, 0) / words.length;
+      const dom = pickDominantStyle(
+        words,
+        words.map((w) => w.charCount)
+      );
+
+      lineRuns.push({
+        str: words.map((w) => w.str).join(' '),
+        words,
+        x: minX,
+        y: minY,
+        right: maxRight,
+        bottom: maxBottom,
+        baselineY: avgBase,
+        fontSize: dom.fontSize,
+        fontFamily: dom.fontFamily,
+        bold: dom.bold,
+        italic: dom.italic,
+        weightKnown: dom.weightKnown,
+        nativeFontName: dom.nativeFontName,
+        nativeFontCssFallback: dom.nativeFontCssFallback,
+        nativeFontLabel: dom.nativeFontLabel,
+      });
+    }
+  }
+
+  lineRuns.sort((a, b) => (Math.abs(a.y - b.y) > 4 ? a.y - b.y : a.x - b.x));
+  return lineRuns;
+}
+
+function buildParagraphGroups(lines: LineRun[]): LineRun[][] {
+  if (lines.length === 0) return [];
+  const paragraphs: LineRun[][] = [];
+
+  for (const line of lines) {
+    let attached = false;
+    // Check recent paragraphs (handles multi-column pages cleanly)
+    for (let i = paragraphs.length - 1; i >= Math.max(0, paragraphs.length - 4); i--) {
+      const para = paragraphs[i];
+      const prev = para[para.length - 1];
+      const maxFs = Math.max(prev.fontSize, line.fontSize);
+      const fsDiffRatio = Math.abs(prev.fontSize - line.fontSize) / Math.max(1, maxFs);
+      if (fsDiffRatio > 0.22) continue;
+
+      const baselineGap = line.baselineY - prev.baselineY;
+      const boxGap = line.y - prev.bottom;
+      if (baselineGap <= maxFs * 0.5 || baselineGap > maxFs * 1.95) continue;
+      if (boxGap > maxFs * 0.9) continue;
+
+      // Require horizontal overlap and compatible left column alignment
+      const paraLeftX = Math.min(...para.map((l) => l.x));
+      const overlapW = Math.min(prev.right, line.right) - Math.max(prev.x, line.x);
+      if (overlapW <= 0) continue;
+      if (Math.abs(line.x - paraLeftX) > Math.max(48, maxFs * 3.5)) continue;
+
+      // Keep short bold headings separate from regular body paragraphs below them
+      if (para.length === 1 && prev.bold && !line.bold && prev.words.length <= 6) continue;
+
+      para.push(line);
+      attached = true;
+      break;
+    }
+
+    if (!attached) {
+      paragraphs.push([line]);
+    }
+  }
+
+  return paragraphs;
+}
+
+function computeLineHeightRatio(lines: LineRun[], fontSize: number): number | undefined {
+  if (lines.length < 2 || fontSize <= 0) return undefined;
+  let sum = 0;
+  let count = 0;
+  for (let i = 1; i < lines.length; i++) {
+    const gap = lines[i].baselineY - lines[i - 1].baselineY;
+    if (gap > fontSize * 0.8 && gap < fontSize * 2.4) {
+      sum += gap / fontSize;
+      count++;
+    }
+  }
+  if (count === 0) return undefined;
+  return Math.max(1.12, Math.min(2.0, Math.round((sum / count) * 100) / 100));
+}
+
+function wordsToSpanItem(
+  id: string,
+  words: WordChunk[],
+  textOverride?: string,
+  lineHeight?: number
+): TextSpanItem {
+  const minX = Math.min(...words.map((w) => w.x));
+  const minY = Math.min(...words.map((w) => w.y));
+  const maxRight = Math.max(...words.map((w) => w.right));
+  const maxBottom = Math.max(...words.map((w) => w.bottom));
+  const dom = pickDominantStyle(
+    words,
+    words.map((w) => w.charCount)
+  );
+  return {
+    id,
+    str: textOverride ?? words.map((w) => w.str).join(' '),
+    x: minX,
+    y: minY,
+    width: Math.max(maxRight - minX, dom.fontSize * 0.45),
+    height: Math.max(maxBottom - minY, dom.fontSize * 1.05),
+    fontSize: dom.fontSize,
+    fontFamily: dom.fontFamily,
+    bold: dom.bold,
+    italic: dom.italic,
+    weightKnown: dom.weightKnown,
+    nativeFontName: dom.nativeFontName,
+    nativeFontCssFallback: dom.nativeFontCssFallback,
+    nativeFontLabel: dom.nativeFontLabel,
+    lineHeight,
+  };
+}
+
+/**
+ * Extracts clickable native text items from a specific PDF page in top-left logical coordinates (pt),
+ * automatically merging per-letter PDF glyphs into clean Words, Lines, Sentences, or Paragraphs.
+ */
+export async function extractPageTextSpans(
+  pdfDoc: PdfJsDocument,
+  sourcePageIndex: number,
+  extraRotation: 0 | 90 | 180 | 270,
+  granularity: TextEditGranularity = 'line'
+): Promise<TextSpanItem[]> {
+  const glyphs = await getCachedRawGlyphs(pdfDoc, sourcePageIndex, extraRotation);
+  const lineRuns = buildLineRunsFromGlyphs(glyphs);
+  const items: TextSpanItem[] = [];
+  let idx = 0;
+
+  if (granularity === 'word') {
+    for (const line of lineRuns) {
+      for (const word of line.words) {
+        items.push(wordsToSpanItem(`txt_w_${sourcePageIndex}_${idx++}`, [word], word.str));
+      }
+    }
+    return items;
+  }
+
+  if (granularity === 'line') {
+    for (const line of lineRuns) {
+      items.push(wordsToSpanItem(`txt_l_${sourcePageIndex}_${idx++}`, line.words, line.str));
+    }
+    return items;
+  }
+
+  const paragraphs = buildParagraphGroups(lineRuns);
+
+  if (granularity === 'paragraph') {
+    for (const paraLines of paragraphs) {
+      const allWords = paraLines.flatMap((l) => l.words);
+      const dom = pickDominantStyle(
+        allWords,
+        allWords.map((w) => w.charCount)
+      );
+      const lineHeight = computeLineHeightRatio(paraLines, dom.fontSize);
+      const joinedText = paraLines.map((l) => l.str).join('\n');
+      items.push(
+        wordsToSpanItem(`txt_p_${sourcePageIndex}_${idx++}`, allWords, joinedText, lineHeight)
+      );
+    }
+    return items;
+  }
+
+  // granularity === 'sentence':
+  // Split lines at sentence endings (. ! ?) while merging full-width multi-line sentences
+  // that don't share a line with another sentence (prevents whiteout overlap on mid-line breaks).
+  for (const paraLines of paragraphs) {
+    type LineSeg = {
+      line: LineRun;
+      words: WordChunk[];
+      endsSentence: boolean;
+      isFullLine: boolean;
+    };
+
+    const segsByLine: LineSeg[][] = paraLines.map((line) => {
+      const segs: LineSeg[] = [];
+      let current: WordChunk[] = [];
+      for (const w of line.words) {
+        current.push(w);
+        if (isSentenceEndingWord(w.str)) {
+          segs.push({ line, words: current, endsSentence: true, isFullLine: false });
+          current = [];
+        }
+      }
+      if (current.length > 0) {
+        segs.push({ line, words: current, endsSentence: false, isFullLine: false });
+      }
+      if (segs.length === 1) {
+        segs[0].isFullLine = true;
+      }
+      return segs;
     });
+
+    let pendingLines: LineRun[] = [];
+    let pendingWords: WordChunk[] = [];
+    const flushPending = () => {
+      if (pendingWords.length === 0) return;
+      const dom = pickDominantStyle(
+        pendingWords,
+        pendingWords.map((w) => w.charCount)
+      );
+      const lh = computeLineHeightRatio(pendingLines, dom.fontSize);
+      const text = pendingLines.map((l) => l.str).join('\n');
+      items.push(wordsToSpanItem(`txt_s_${sourcePageIndex}_${idx++}`, pendingWords, text, lh));
+      pendingLines = [];
+      pendingWords = [];
+    };
+
+    for (const lineSegs of segsByLine) {
+      if (lineSegs.length === 1 && lineSegs[0].isFullLine) {
+        const seg = lineSegs[0];
+        pendingLines.push(seg.line);
+        pendingWords.push(...seg.words);
+        if (seg.endsSentence) {
+          flushPending();
+        }
+      } else {
+        // Mid-line sentence break: flush any pending full-line run first, then emit clean non-overlapping segments
+        flushPending();
+        for (const seg of lineSegs) {
+          items.push(
+            wordsToSpanItem(
+              `txt_s_${sourcePageIndex}_${idx++}`,
+              seg.words,
+              seg.words.map((w) => w.str).join(' ')
+            )
+          );
+        }
+      }
+    }
+    flushPending();
   }
 
   return items;
@@ -1496,21 +1989,52 @@ export async function exportAnnotatedPdf(
   options?: { stripMetadata?: boolean }
 ): Promise<Uint8Array> {
   const srcDoc = await PDFDocument.load(originalBytes, { ignoreEncryption: true });
-  const outDoc = await PDFDocument.create();
+  const srcPageCount = srcDoc.getPageCount();
 
-  if (!options?.stripMetadata) {
-    const title = srcDoc.getTitle();
-    const author = srcDoc.getAuthor();
-    if (title) outDoc.setTitle(title);
-    if (author) outDoc.setAuthor(author);
-    outDoc.setProducer('Kreatif PDF');
-  } else {
+  const isOriginalPageOrder =
+    pages.length === srcPageCount &&
+    pages.every((p, idx) => p.sourcePageIndex === idx && p.extraRotation === 0);
+
+  // Fast path: untouched document with no annotations and no metadata stripping
+  if (isOriginalPageOrder && annotations.length === 0 && !options?.stripMetadata) {
+    return originalBytes;
+  }
+
+  // Check whether any page requires upright coordinate normalization
+  const pageNeedsNorm = pages.map((pageState) => {
+    if (pageState.sourcePageIndex === null) return false;
+    const srcPage = srcDoc.getPage(pageState.sourcePageIndex);
+    const origRot = ((srcPage.getRotation().angle % 360) + 360) % 360;
+    const totalRot = (origRot + pageState.extraRotation) % 360;
+    const cropBox = srcPage.getCropBox();
+    const mediaBox = srcPage.getMediaBox();
+    const box = cropBox || mediaBox;
+    return totalRot !== 0 || Math.abs(box.x) > 0.5 || Math.abs(box.y) > 0.5;
+  });
+
+  // In-place fast path: preserves 100% of shared PDF objects/fonts without duplicating resources
+  const canEditInPlace =
+    isOriginalPageOrder &&
+    pages.every((pageState, idx) => {
+      if (!pageNeedsNorm[idx]) return true;
+      return !annotations.some((a) => a.pageId === pageState.id);
+    });
+
+  const outDoc = canEditInPlace ? srcDoc : await PDFDocument.create();
+
+  if (options?.stripMetadata) {
     outDoc.setTitle('');
     outDoc.setAuthor('');
     outDoc.setSubject('');
     outDoc.setKeywords([]);
     outDoc.setProducer('Kreatif PDF');
     outDoc.setCreator('');
+  } else if (!canEditInPlace) {
+    const title = srcDoc.getTitle();
+    const author = srcDoc.getAuthor();
+    if (title) outDoc.setTitle(title);
+    if (author) outDoc.setAuthor(author);
+    outDoc.setProducer('Kreatif PDF');
   }
 
   // Font cache
@@ -1523,11 +2047,38 @@ export async function exportAnnotatedPdf(
     return embedded;
   };
 
-  for (const pageState of pages) {
+  // When building a new document, batch all un-normalized copyPages into ONE call so pdf-lib
+  // shares a single PDFObjectCopier and NEVER duplicates shared fonts/images across pages.
+  const batchedCopiedPages = new Map<number, ReturnType<PDFDocument['getPage']>>();
+  if (!canEditInPlace) {
+    const copySlotMap: Array<{ slotIdx: number; srcIdx: number }> = [];
+    pages.forEach((pageState, slotIdx) => {
+      if (pageState.sourcePageIndex !== null && !pageNeedsNorm[slotIdx]) {
+        copySlotMap.push({ slotIdx, srcIdx: pageState.sourcePageIndex });
+      }
+    });
+    if (copySlotMap.length > 0) {
+      const copied = await outDoc.copyPages(
+        srcDoc,
+        copySlotMap.map((entry) => entry.srcIdx)
+      );
+      copySlotMap.forEach((entry, i) => {
+        batchedCopiedPages.set(entry.slotIdx, copied[i]);
+      });
+    }
+  }
+
+  for (let slotIdx = 0; slotIdx < pages.length; slotIdx++) {
+    const pageState = pages[slotIdx];
     let targetPage;
 
-    if (pageState.sourcePageIndex === null) {
+    if (canEditInPlace) {
+      targetPage = outDoc.getPage(slotIdx);
+    } else if (pageState.sourcePageIndex === null) {
       targetPage = outDoc.addPage([pageState.width, pageState.height]);
+    } else if (!pageNeedsNorm[slotIdx]) {
+      const copied = batchedCopiedPages.get(slotIdx)!;
+      targetPage = outDoc.addPage(copied);
     } else {
       const srcPage = srcDoc.getPage(pageState.sourcePageIndex);
       const origRot = ((srcPage.getRotation().angle % 360) + 360) % 360;
@@ -1536,52 +2087,44 @@ export async function exportAnnotatedPdf(
       const mediaBox = srcPage.getMediaBox();
       const box = cropBox || mediaBox;
 
-      const needsNormalization =
-        totalRot !== 0 || Math.abs(box.x) > 0.5 || Math.abs(box.y) > 0.5;
+      // Normalize rotated or cropped pages cleanly into an upright coordinate space
+      const embedded = await outDoc.embedPage(srcPage, {
+        left: box.x,
+        bottom: box.y,
+        right: box.x + box.width,
+        top: box.y + box.height,
+      });
 
-      if (!needsNormalization) {
-        const [copied] = await outDoc.copyPages(srcDoc, [pageState.sourcePageIndex]);
-        targetPage = outDoc.addPage(copied);
-      } else {
-        // Normalize rotated or cropped pages cleanly into an upright coordinate space
-        const embedded = await outDoc.embedPage(srcPage, {
-          left: box.x,
-          bottom: box.y,
-          right: box.x + box.width,
-          top: box.y + box.height,
+      const visW = totalRot === 90 || totalRot === 270 ? box.height : box.width;
+      const visH = totalRot === 90 || totalRot === 270 ? box.width : box.height;
+      targetPage = outDoc.addPage([visW, visH]);
+
+      if (totalRot === 0) {
+        targetPage.drawPage(embedded, { x: 0, y: 0, width: box.width, height: box.height });
+      } else if (totalRot === 90) {
+        targetPage.drawPage(embedded, {
+          x: 0,
+          y: visH,
+          width: box.width,
+          height: box.height,
+          rotate: degrees(-90),
         });
-
-        const visW = totalRot === 90 || totalRot === 270 ? box.height : box.width;
-        const visH = totalRot === 90 || totalRot === 270 ? box.width : box.height;
-        targetPage = outDoc.addPage([visW, visH]);
-
-        if (totalRot === 0) {
-          targetPage.drawPage(embedded, { x: 0, y: 0, width: box.width, height: box.height });
-        } else if (totalRot === 90) {
-          targetPage.drawPage(embedded, {
-            x: 0,
-            y: visH,
-            width: box.width,
-            height: box.height,
-            rotate: degrees(-90),
-          });
-        } else if (totalRot === 180) {
-          targetPage.drawPage(embedded, {
-            x: visW,
-            y: visH,
-            width: box.width,
-            height: box.height,
-            rotate: degrees(180),
-          });
-        } else if (totalRot === 270) {
-          targetPage.drawPage(embedded, {
-            x: visW,
-            y: 0,
-            width: box.width,
-            height: box.height,
-            rotate: degrees(90),
-          });
-        }
+      } else if (totalRot === 180) {
+        targetPage.drawPage(embedded, {
+          x: visW,
+          y: visH,
+          width: box.width,
+          height: box.height,
+          rotate: degrees(180),
+        });
+      } else if (totalRot === 270) {
+        targetPage.drawPage(embedded, {
+          x: visW,
+          y: 0,
+          width: box.width,
+          height: box.height,
+          rotate: degrees(90),
+        });
       }
     }
 
@@ -1847,10 +2390,14 @@ export async function exportAnnotatedPdf(
 export async function compressPdfBytes(
   inputBytes: Uint8Array,
   settings: CompressionSettings,
-  onProgress?: (currentPage: number, totalPages: number) => void
+  onProgress?: (currentPage: number, totalPages: number) => void,
+  referenceOriginalSize?: number
 ): Promise<CompressionResult> {
   const startedAt = performance.now();
-  const originalSize = inputBytes.byteLength;
+  const originalSize =
+    referenceOriginalSize && referenceOriginalSize > 0
+      ? referenceOriginalSize
+      : inputBytes.byteLength;
 
   if (settings.mode === 'lossless') {
     const doc = await PDFDocument.load(inputBytes, { ignoreEncryption: true });
@@ -1859,7 +2406,7 @@ export async function compressPdfBytes(
       doc.setAuthor('');
       doc.setSubject('');
       doc.setKeywords([]);
-      doc.setProducer('LokaPDF');
+      doc.setProducer('Kreatif PDF');
       doc.setCreator('');
     }
     onProgress?.(1, 1);
@@ -1886,9 +2433,9 @@ export async function compressPdfBytes(
 
   const outDoc = await PDFDocument.create();
   if (settings.stripMetadata) {
-    outDoc.setProducer('LokaPDF');
+    outDoc.setProducer('Kreatif PDF');
   } else {
-    outDoc.setProducer('LokaPDF Compressor');
+    outDoc.setProducer('Kreatif PDF Compressor');
   }
 
   const scale = settings.dpi / 72;

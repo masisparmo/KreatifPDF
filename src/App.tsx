@@ -75,6 +75,7 @@ const DEFAULT_STYLE: ToolStyleDefaults = {
   textBackground: false,
   stampLabel: 'DISETUJUI',
   penBrush: 'ballpoint',
+  editTextGranularity: 'line',
 };
 
 type ReplaceImageTarget =
